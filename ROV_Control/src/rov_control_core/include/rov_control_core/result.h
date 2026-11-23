@@ -34,7 +34,8 @@ enum class ErrorCode
   START_TILTED,          // 初始姿态倾斜过大
   INVALID_SAMPLING,      // 采样时间、步长或点数不合法
   BUFFER_TOO_SMALL,      // 调用者提供的参考数组空间不足
-  NUMERICAL_RANGE        // 数值太大或精度不足，无法可靠表示结果
+  NUMERICAL_RANGE,       // 数值太大或精度不足，无法可靠表示结果
+  OUTSIDE_MODEL_DOMAIN  // 预测状态越出当前动力学模型的物理适用域
 };
 
 struct Status

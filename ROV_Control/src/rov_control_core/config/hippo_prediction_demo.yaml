@@ -1,0 +1,32 @@
+# 基体近似的给定输入预测；不是控制器配置，也不向推进器发命令。
+profile: hippo_base_approx
+model:
+  mass_kg: 2.31
+  inertia_B_kgm2:
+    - [0.0024, 0.0, 0.0]
+    - [0.0, 0.010717, 0.0]
+    - [0.0, 0.0, 0.010717]
+  linear_damping_Ns_per_m: [5.39, 17.36, 17.36]
+  angular_damping_Nms_per_rad: [0.00174, 0.007, 0.007]
+  added_mass_linear_kg: [1.11, 2.8, 2.8]
+  added_mass_angular_kgm2: [0.00451, 0.0163, 0.0163]
+  gravity_mps2: 9.81 # 保留讲义手算值；本次Gazebo世界实读为9.80，对照时只改这一项
+  buoyancy_force_N: 22.887711 # 2.31*9.81*1.01，独立于质量保存
+  buoyancy_center_B_m: [0.0, 0.0, 0.01]
+  full_submergence_z_W_m: -0.1 # 对浮心世界高度的上界
+quaternion:
+  norm_tolerance: 0.001
+  min_norm: 1.0e-12
+integration:
+  sample_period_s: 0.05
+  substeps: 4
+initial_state:
+  p_W_m: [2.0, 2.0, -0.5]
+  q_WB_wxyz: [0.9659258262890683, 0.0, 0.0, 0.25881904510252074]
+  v_W_mps: [0.08660254037844387, 0.05, 0.0]
+  omega_B_radps: [0.0, 0.0, 0.2]
+max_thruster_command: 0.4
+input_segments:
+  - steps: 30
+    force_x_N: 0.6
+    torque_B_Nm: [0.0, 0.0, 0.002]

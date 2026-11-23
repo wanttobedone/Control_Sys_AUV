@@ -2,7 +2,7 @@
 
 自研 ROV 规划与控制学习工程。算法、节点、测试使用 C++；自有启动文件统一为 XML 内容、`.launch` 后缀。
 
-## 1. 系统目标与当前进度（2026-11-09）
+## 1. 系统目标与当前进度（2026-11-16）
 
 | 部分 | 当前状态 |
 |---|---|
@@ -13,7 +13,8 @@
 | 逐电机开环工具 MotorProbeNode | 已实现；软件接线验证与使用说明见 §11，尚未连接本项目真机 |
 | USTROV 真机手柄开环 | 10-27 用户报告 lab 经网线连接 Pi，运行 core + joystick 完成开环操作；本次源码核对与接入边界见 §14 |
 | 视觉基础 | 湿标定候选K/D及Pi单标签PnP已跑通；97帧记录见§13.13。0.3.0只读ROS接口已实现、23项软件测试通过；修复采集配置后用户确认RViz显示ID16并收到有效camera_pose，跨机视觉链已运行。测频含主动遮挡，持续可见帧率未单测。机体融合进度见§13.17，视觉控制尚未接入；视觉部署见§13.15 |
-| MPC、真机闭环 | 尚未实现/验收；手柄开环不代表这些功能已完成 |
+| 联合NMPC | 第1批13状态模型、RK4、给定输入预测已实现，17项新测试与31项回归通过；使用和Gazebo短时对照见§15。优化器及联合NMPC闭环待第7/9轮 |
+| 真机自动闭环 | 尚未实现/验收；当前用户设备仍为手柄开环与只读状态链 |
 | 机体视觉与IMU/压力融合 | 已实现并由用户在Pi/lab运行；11-09压力/倾斜对齐通过，放宽参数已确认生效但仍未READY/home，随后发生IMU缺口故障。已补充诊断v2和首次故障保留，14项融合测试通过，待lab部署取具体阻塞数值，详§13.18 |
 
 **现在可发布一个相对启动原点的 XY 坐标，驱动 Hippo 转向、跟踪并到点保持。直接从 §10 使用新入口。** 控制为纵向 PD/模型前馈、LOS 航向、姿态 PD；深度仅监测，MPC 尚未加入。当前使用 USTROV 真值反馈，不经过 PX4，不代表视觉/惯导融合已验收。§3–7 保留只读预览，§9 保留有限输入试验，它们是独立诊断入口。
@@ -1913,3 +1914,155 @@ USTROV 本地仍为 f22f647。本次继续读取手柄、混控、执行桥及�
 若未来仅替代手柄生成“向前开环”输入，可按明确的无量纲等级s输出Fx=51.42s、其余通道为零，持续发布两条setpoint并更新stamp/ignore字段；这是接口设计例子，尚未新增入口。只允许一个命令来源。向前0.2m/s需要速度反馈控制器，向前0.2m需要位置参考/轨迹与状态反馈，不能把这两种目标直接填入thrust_setpoint.x。
 
 包与运行时的对应示例：ustrov_core目录通过package.xml声明包身份；CMakeLists把main.cpp和px4_actuator_bridge.cpp编译成一个px4_actuator_bridge可执行文件。启动该文件产生进程，main创建Px4ActuatorBridge节点并spin。一个包可有多个可执行文件、库或仅消息/配置；一个节点实现可分散在多个文件。手柄是另一种部署：joy与ustrov_remote_control两个包的组件，装进同一个component_container进程，成为joystick与joystick_mapper两个节点，对应ROS1 nodelet的部署思路。
+
+## 15. 第1批NMPC代码：模型与积分预测（2026-11-16）
+
+本批按用户确认的总体设计§7.3实现。当前功能是：**给定一个初始状态和未来四输入序列，预测13维状态随时间的变化。** 核心是普通C++/Eigen数学库；独立示例读YAML、写CSV；本批未新增ROS节点。后续第7轮加入代价、约束和优化器，第9轮接入控制周期。十轮计划及理解确认只维护在[MPC学习路线](docs/MPC_LEARNING_ROADMAP.md)。
+
+### 15.1 文件与复用
+
+以下路径相对于`src/rov_control_core/`；新增C++注释沿用现有文件的中文职责、坐标/单位、计算步骤及边界说明风格。
+
+| 文件 | 作用 |
+|---|---|
+| `include/rov_control_core/prediction/hippo_dynamics.h`、`src/prediction/hippo_dynamics.cpp` | 13状态/四输入/物理参数、状态打包、连续模型和分项力矩 |
+| `include/rov_control_core/prediction/rk4_predictor.h`、`src/prediction/rk4_predictor.cpp` | 单区间RK4、整段预测、四元数处理和失败传播 |
+| `examples/hippo_prediction_demo.cpp` | 配置→分配估计→预测→CSV/配置快照；没有执行器输出 |
+| `config/hippo_prediction_demo.yaml` | 完整教学配置，参数可直接修改；来源为总体设计§7.2基体近似 |
+| `test/test_hippo_dynamics.cpp`、`test/test_hippo_prediction.cpp` | 9项连续模型测试、8项积分/预测测试 |
+| 现有`CMakeLists.txt`、`package.xml`、`result.h` | 构建/示例依赖声明、CTest与安装；错误码末尾追加`OUTSIDE_MODEL_DOMAIN` |
+
+复用`RobotState`、`Status/Result<T>`、`HippoAllocator`和原有构建方式。轨迹、PD、状态ROS适配与执行链没有改动；未修改USTROV。yaml-cpp只链接示例，核心库仅链接Eigen；`ROV_CORE_BUILD_PREDICTION_DEMO=OFF`可关闭示例依赖。没有安装CasADi/IPOPT等新求解器。
+
+### 15.2 一次预测的函数调用和数据流
+
+```text
+main
+ ├─ parseArguments             命令行→配置路径和新输出前缀
+ ├─ loadConfig                 YAML→DemoConfig
+ ├─ runPrediction
+ │   ├─ HippoDynamics::create  参数检查、缓存惯量逆矩阵
+ │   ├─ Rk4Predictor::create   保存模型、区间时长和内部子步数
+ │   ├─ packState             RobotState→13维模型初态
+ │   ├─ expandInputSegments    分段描述→每区间一组请求
+ │   ├─ HippoAllocator::allocate（逐组）→分配后物理输入估计
+ │   └─ rollout
+ │       └─ step（每个输入区间）
+ │           └─ rk4Substep（每个积分子步）
+ │               └─ evaluate（四个RK4阶段）
+ ├─ writeCsv                  状态、请求/分配估计及诊断
+ └─ writeManifest             本次实际配置和计算摘要
+```
+
+`RobotState`中的`p_W`为世界位置[m]，`q_WB`为机体到世界的单位四元数，`v_W`为世界线速度[m/s]，`omega_B`为机体角速度[rad/s]。W为Z向上的固定世界系，B为FLU机体系。`packState()`按位置3、四元数w/x/y/z共4、机体线速度3、机体角速度3的顺序打包；只将`v_W`旋转回机体系，不把时间戳塞进状态数组。
+
+`ControlInput`只含`force_x_N`和三维`torque_B_Nm`，即前向力[N]及滚转/俯仰/偏航力矩[N·m]。分配发生在示例层。`evaluate()`本身不裁剪输入：它依次计算推进力/矩、水动力、重浮力、恢复力矩，再给出四组瞬时变化率；分项力矩保留在`ModelEvaluation`中供诊断。
+
+`step()`把一个输入保持整个预测区间，再执行内部RK4子步；每个阶段状态均从该子步起点构造。旋转矩阵使用中间四元数的单位化副本，四元数变化率使用原中间分量；完整子步末规范化，不强制四元数w为正。`rollout()`把本次`step()`返回的状态交给下一步，最后统一返回状态数组及诊断。对象只保存固定参数和设置，不保存反馈历史、参考轨迹或求解器热启动信息。
+
+例如默认配置：区间时长0.05s，每区间4个积分子步，每子步0.0125s；30组输入对应31个状态节点、1.5s预测时长、480次连续模型评估。程序按顺序算完这些节点，不会等真实时间走过1.5s，也不会在中间收到新反馈。未来NMPC会用这个预测过程评价不同候选输入，再选择第一步控制量。
+
+所有公开计算接口返回`Result<T>`：先检查`ok()`，成功才读取`value()`；失败读取`status()`的代码和中文原因。坏参数、NaN/Inf、零/明显非单位初态四元数、数值溢出、越出恒浮力适用域均不返回有效完整预测。`rollout()`的错误注明区间，`step()`注明子步；上一次成功结果是独立对象，不会被失败调用覆盖。
+
+### 15.3 构建和运行
+
+已在本机WSL Ubuntu-24.04、g++13.3、CMake、Eigen、GoogleTest1.14、yaml-cpp环境运行。下列第一行是本工作区路径；Ubuntu原生开发时换成自己的`ROV_Control`根目录即可，纯数学示例不需要先启动ROS/Gazebo。
+
+```bash
+cd /mnt/c/DeskFiles/MPC-Mamba/Control_Sys_AUV/ROV_Control
+cmake -S src/rov_control_core -B build/nmpc-a \
+  -DROV_CORE_WITH_AMENT=OFF -DBUILD_TESTING=ON \
+  -DROV_CORE_BUILD_PREDICTION_DEMO=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+cmake --build build/nmpc-a -j2
+ctest --test-dir build/nmpc-a --output-on-failure
+./build/nmpc-a/hippo_prediction_demo \
+  --config src/rov_control_core/config/hippo_prediction_demo.yaml \
+  --output-prefix build/nmpc-a/my_first_prediction
+```
+
+正常输出为31个状态、480次模型评估，生成`my_first_prediction.csv`和`my_first_prediction.meta.yaml`。再次运行需换新的输出前缀；已有结果拒绝覆盖。`substeps`、每段`steps`必须为正整数。将`substeps`改成−1和使用已有输出前缀，均已验证非零退出并给出具体错误。
+
+本机还加载`/opt/ros/jazzy/setup.bash`、已有USTROV underlay及`install-b/local_setup.bash`，执行了以下兼容性构建，核心库和已有ROS节点两个包均成功：
+
+```bash
+MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2 colcon \
+  --log-base build/nmpc-a-ros-log build \
+  --base-paths src/rov_control_core src/rov_control_ros \
+  --build-base build/nmpc-a-ros --install-base install-nmpc-a \
+  --executor sequential \
+  --cmake-args -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=RelWithDebInfo
+```
+
+这是兼容性检查，不是新NMPC节点启动。若直接增量构建ament目录，也要先加载Jazzy环境。本次首次挂载盘构建出现0.018s文件时钟偏差警告，加载环境后的增量构建已正常完成。
+
+### 15.4 数值验证和日志读法
+
+4个CTest入口均通过，XML中共48项用例：21项规划、10项跟踪/分配、9项连续模型、8项预测。新增检查覆盖独立手算变化率、非零耦合、恢复矩/阻尼方向、非对角正定惯量、解析特例、固定时长四阶收敛、四元数解析旋转及正负号等价、输入保持、错误与适用域传播。
+
+解析特例使用质量2.31kg、前向阻尼5.39N·s/m、推力0.6N、初速度0.1m/s、初始前向位置0m，并特意令浮力等于重力、关闭无关耦合。区间0.05s、仅1个RK4子步时：
+
+| 量 | RK4 | 独立解析值 |
+|---|---:|---:|
+| 末前向速度[m/s] | 0.1012462339875274 | 0.1012462359869630 |
+| 末前向位置[m] | 0.0050317624283510 | 0.0050317615714500 |
+
+该特例隔离积分误差；默认完整配置仍有1.01倍基体重量的浮力和完整水动力耦合。
+
+默认完整预测初态位置(2,2,−0.5)m、偏航30°，世界速度(0.08660254,0.05,0)m/s、机体角速度(0,0,0.2)rad/s；每段请求[0.6N,0,0,0.002N·m]，30段、每段0.05s，推进器归一化指令上限0.4。只把内部子步4改为8，两次均覆盖1.5s、输出31节点，模型评估480→960；31节点中最大单分量差：位置4.32×10⁻¹⁰m、速度3.04×10⁻⁹m/s、角速度1.40×10⁻⁸rad/s。这只比较数值积分精度。
+
+另一次饱和示例持续1个区间。当时请求为前向100 N、偏航0.002 N·m、其余力矩为零。同比缩放系数0.105553，分配估计为前向10.555322 N、偏航0.0002111 N·m，预测使用分配估计值。测试另直接给连续模型100 N，检查模型本身是否再次限幅。
+
+**2026-11-18，前进与滚转共用四台桨。** 使用§15.3的离线示例及同一默认配置，把输入段换成下列三段，各保持0.05 s。该次运行输出4个状态、48次连续模型评估。前两段的 `allocation_scale` 都是1。第三段需要单桨(1, 3, 1, 3) N，程序返回缩放系数0.8798667，分配后的单桨估计为(0.879867, 2.6396, 0.879867, 2.6396) N。用学习路线§0.14的单桨不等式可以复算缩放前的需求。
+
+复现时将默认YAML另存为 `build/nmpc-a/forward_roll.yaml`，保留 `max_thruster_command: 0.4`，用以下内容替换其 `input_segments`。在WSL的ROV_Control根目录运行 `./build/nmpc-a/hippo_prediction_demo --config build/nmpc-a/forward_roll.yaml --output-prefix build/nmpc-a/forward_roll_01`，重复运行时换新输出前缀。
+
+```yaml
+input_segments:
+  - {steps: 1, force_x_N: 8.0, torque_B_Nm: [0, 0, 0]}
+  - {steps: 1, force_x_N: 0.0, torque_B_Nm: [0.04, 0, 0]}
+  - {steps: 1, force_x_N: 8.0, torque_B_Nm: [0.04, 0, 0]}
+```
+
+CSV每行对应一个预测节点；该行的输入控制从此节点到下一个节点的区间。31行中的末行只有状态，后续输入/诊断列留空。重点字段：
+
+| 字段 | 含义 |
+|---|---|
+| `prediction_step`、`prediction_time_s` | 预测节点编号及相对起点的数学时间，不是ROS接收时间 |
+| `pred_p_W_*`、`pred_q_WB_*`、`pred_v_B_*`、`pred_omega_B_*` | 模型预测，坐标/单位写在列名中 |
+| `request_*` | 示例请求的四分量物理输入 |
+| `allocated_estimate_*` | 分配器返回的静态输入估计；示例实际交给预测器的值 |
+| `thruster_0_N`…`thruster_3_N`、`throttle_0`…`throttle_7` | 分配计算的单桨推力及八槽指令；本构型后四槽为零 |
+| `allocation_scale` | 共享推力约束造成的同比缩放；小于1表示请求被缩小 |
+| `min_submergence_margin_m` | 该区间各RK4阶段及输出的最小浸没高度余量 |
+| `max_quaternion_norm_error`、`model_evaluations` | 规范化前最大范数偏差、该区间连续模型调用次数 |
+
+侧文件保存实际读入的参数/初态/输入段及规范化后初态，并标明`state_kind: prediction`和`input_source: allocation_estimate`。画默认预测时，可先看世界XY路径，再看三轴速度/角速度与输入；有实录对照时必须以同一源时间、同一坐标叠加，不能把`pred_*`复制成“反馈”。
+
+### 15.5 Gazebo短时对照与保留问题
+
+本机已实际运行Gazebo Sim 8，复用现有Hippo与C1有限输入入口，ROS domain 84、仅本机发现、Gazebo独立partition；没有连接真实设备。underlay为`~/rov_sim/USTROV/ustrov_ws/install`，旧控制入口来自`install-b`。全部本次启动的仿真/输入进程已退出。11-18已清理教学中间输出与测试报告。下表直接给出已取得的结果。原始Gazebo采集与相应复现配置、脚本在忽略目录`build/nmpc-a/`。
+
+**参数核对。** 运行世界导出的SDF中重力为(0,0,−9.80)m/s²、物理步长0.004s；浮力插件源码固定乘9.81。实际使用的安装目录Hippo xacro展开为21个link：基体2.31kg，20个附属link各10⁻⁵kg，总质量2.3102kg；附属惯量和活动桨关节不能由基体惯量自动代表。本批仍明确使用`hippo_base_approx`，没有仅把总质量塞进去就称整机精确模型。推进器上升/下降时间常数在展开SDF中均为0。
+
+**零输入0.5s。** 将仿真体复位到约(1.3,1.0,−0.5)m，从实际完全浸没帧出发，用25个0.02s区间、每区间4个子步预测。实录初始竖直速度约0.000845m/s；不是假定静止。重力9.81时，末高度误差0.00050066m、竖直速度误差约0.00120677m/s。只把重力改为运行值9.80、浮力仍保持22.887711N后，末高度误差8.27×10⁻⁶m、末竖直速度误差9.28×10⁻⁵m/s；26个比较节点中的最大高度误差2.24×10⁻⁵m。参数修正解释了主要偏差，余量包含基体近似和仿真积分差异。
+
+教学YAML保留9.81以复现讲义手算；与当前Gazebo比较时复制配置并只改`gravity_mps2: 9.8`，不要联动重算`buoyancy_force_N`。原始数据为`zero_submerged.jsonl`，取188.18–188.68s；可用`zero_compare.yaml`和`zero_g98.yaml`重新计算两组预测。此前浮到水面附近的采集段已排除，不用于恒浮力模型比较。
+
+**四轴有限脉冲。** C1仍用原配置：基线1s、升/保持/降各0.1s、观察1s；surge/roll/pitch无量纲幅值0.6，yaw为0.55，各次均正常FINISHED。记录`thruster_command`源时间和Gazebo真值Odometry；按现有推力曲线、安装符号和分配矩阵重建分配后物理输入估计。平台段分别为0.573025N、0.00573025N·m、0.03930342N·m、0.01251509N·m。它们来自记录的电机命令及静态模型，不称为推力传感器实测。
+
+每轴从同一实录初态重放0.5s，按命令源时间在4ms网格零阶保持，模型子步1；实际Odometry每20ms与对应预测节点比较。输入源时间尚不等于插件实际施力时间，切换处差异需连同执行时序分析。以下是26个节点上误差向量长度的最大值，姿态误差采用两个四元数之间的最小旋转角：
+
+| 输入通道 | 最大位置差[m] | 最大姿态角差[rad] | 最大线速度差[m/s] | 最大角速度差[rad/s] |
+|---|---:|---:|---:|---:|
+| surge | 6.15×10⁻⁵ | 0.005381 | 0.0001342 | 0.05646 |
+| roll | 4.19×10⁻⁵ | 0.004793 | 0.0001115 | 0.05138 |
+| pitch | 4.20×10⁻⁵ | 0.005394 | 0.0001114 | 0.05647 |
+| yaw | 4.19×10⁻⁵ | 0.004931 | 0.0001107 | 0.05182 |
+
+窗口起点分别为仿真时间825.06、844.68、866.28、886.40s。数据为`{channel}_pulse_odom.jsonl`、`{channel}_pulse_motors.csv`，复算预测用`{channel}_full.yaml`。另在恒定输入平台取0.04–0.06s局部窗口，主要方向末速度差分别约5.59×10⁻⁵m/s、0.001780/0.000811/0.000327rad/s，支持力/矩方向与主要响应量级；此局部检查不能替代完整脉冲的误差表。
+
+**未解决的具体差异。** 完整脉冲四组最大角速度差都主要出现在窗口约0.36s的停桨附近、沿滚转轴。基体模型未显式包含活动桨关节及其瞬态反作用，实际命令施加时刻也未逐物理步记录；这是下一次分解偏差的两个具体方向，目前尚未确认唯一原因。后续模型匹配应补带仿真时间的单桨实际推力/转速与机体角速度记录，再区分执行时序、关节反作用和合成惯量；本批没有改阻尼去拟合这段瞬态，也没有宣称完整预测时域已验收。
+
+本次尝试过C1幅值0.3，其单桨指令0.075落在模型死区内，因此不作为有效非零受力验证；随后按上述已验证幅值重做。初次切换后台节点时有命令源重叠，启动请求被原门控拒绝；退出旧节点并重新记录后才得到四组FINISHED数据。失败尝试原记录保留，与正式对照分开。
+
+当前交付结论：模型/积分数学组件和可复现预测示例已完成；零输入参数偏差已定位，四轴短时对照得到具体误差和停桨开放问题。后续代价/约束教学可以继续，以本批代码作为数值参考；进入联合NMPC仿真验收前继续处理模型匹配，不把本批结果写成控制性能或稳定性证明。

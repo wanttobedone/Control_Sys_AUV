@@ -9,6 +9,9 @@
   <!-- ament 负责 ROS 2 包构建与导出；算法只依赖 Eigen，测试依赖 GoogleTest。 -->
   <buildtool_depend>ament_cmake</buildtool_depend>
   <depend>eigen</depend>
+  <!-- YAML 仅用于可关闭的独立预测示例；不导出为核心库依赖。 -->
+  <build_depend>yaml-cpp</build_depend>
+  <exec_depend>yaml-cpp</exec_depend>
   <test_depend>gtest</test_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

@@ -10,7 +10,7 @@ if(ROV_CORE_WITH_AMENT)
 endif()
 find_package(Eigen3 3.3 REQUIRED NO_MODULE)
 
-# 规划与水平跟踪的实现文件编译成同一个库；头文件中的类声明供调用方包含。
+# 规划、水平跟踪和非线性预测编译成同一个库；头文件中的类声明供调用方包含。
 # 带命名空间的别名使依赖关系明确：调用方链接 rov_control_core::rov_control_core。
 add_library(${PROJECT_NAME}
   src/planning/workspace_bounds.cpp
@@ -18,6 +18,8 @@ add_library(${PROJECT_NAME}
   src/planning/quintic_trajectory.cpp
   src/tracking/planar_tracker.cpp
   src/tracking/hippo_allocator.cpp
+  src/prediction/hippo_dynamics.cpp
+  src/prediction/rk4_predictor.cpp
 )
 add_library(rov_control_core::rov_control_core ALIAS ${PROJECT_NAME})
 # std::optional、std::clamp 等需要 C++17；不使用编译器私有语言扩展。
@@ -35,8 +37,19 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
 endif()
 
+# YAML 只属于独立示例，核心库仍只链接 Eigen。
+option(ROV_CORE_BUILD_PREDICTION_DEMO "Build the YAML/CSV prediction example" ON)
+if(ROV_CORE_BUILD_PREDICTION_DEMO)
+  find_package(yaml-cpp REQUIRED)
+  add_executable(hippo_prediction_demo examples/hippo_prediction_demo.cpp)
+  target_link_libraries(hippo_prediction_demo PRIVATE ${PROJECT_NAME} yaml-cpp)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(hippo_prediction_demo PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow)
+  endif()
+endif()
+
 # CTest 负责运行测试程序；GoogleTest 负责程序内部的用例。
-# 当前数学核心有21个规划用例、7个跟踪/分配用例，另有两个CTest入口。
+# 4个CTest入口分别运行规划、跟踪/分配、连续模型和RK4预测的GoogleTest用例。
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
@@ -53,6 +66,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_planar_tracking PRIVATE ${PROJECT_NAME} GTest::gtest_main)
   add_test(NAME planar_tracking COMMAND test_planar_tracking
     "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/planar_tracking.xml")
+  foreach(prediction_test hippo_dynamics hippo_prediction)
+    add_executable(test_${prediction_test} test/test_${prediction_test}.cpp)
+    target_link_libraries(test_${prediction_test} PRIVATE ${PROJECT_NAME} GTest::gtest_main)
+    add_test(NAME ${prediction_test} COMMAND test_${prediction_test}
+      "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/${prediction_test}.xml")
+  endforeach()
 endif()
 
 if(ROV_CORE_WITH_AMENT)
@@ -60,6 +79,10 @@ if(ROV_CORE_WITH_AMENT)
   install(TARGETS ${PROJECT_NAME} EXPORT export_${PROJECT_NAME}
     ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
   install(DIRECTORY include/ DESTINATION include)
+  if(ROV_CORE_BUILD_PREDICTION_DEMO)
+    install(TARGETS hippo_prediction_demo RUNTIME DESTINATION lib/${PROJECT_NAME})
+    install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)
+  endif()
   ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
   ament_export_dependencies(Eigen3)
   ament_package()
