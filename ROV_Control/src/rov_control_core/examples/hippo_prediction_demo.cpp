@@ -3,6 +3,7 @@
  * 本程序不运行优化器，不发布执行器消息；输出只有模型预测。
  * YAML 仅属于示例入口，核心库没有 YAML/ROS 依赖。
  */
+#include "rov_control_core/io/model_yaml.h"
 #include "rov_control_core/prediction/rk4_predictor.h"
 #include "rov_control_core/tracking/hippo_allocator.h"
 #include <algorithm>
@@ -76,42 +77,6 @@ Result<Arguments> parseArguments(int argc, char **argv)
   return Result<Arguments>::success(out);
 }
 
-// YAML 的有符号转换可能把负整数变成极大无符号数；这里逐字符限定为十进制正整数。
-std::size_t readCount(const YAML::Node &node, const std::string &name)
-{
-  const std::string text = node.as<std::string>();
-  std::size_t value = 0;
-  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-  if (parsed.ec != std::errc() || parsed.ptr != text.data() + text.size() || value == 0)
-  {
-    throw std::invalid_argument(name + "必须为可表示的正整数");
-  }
-  return value;
-}
-
-double readScalar(const YAML::Node &node, const std::string &name)
-{
-  const double value = node.as<double>();
-  if (!std::isfinite(value))
-  {
-    throw std::invalid_argument(name + "必须为有限数");
-  }
-  return value;
-}
-
-Eigen::Vector3d readVector3(const YAML::Node &node, const std::string &name)
-{
-  if (!node.IsSequence() || node.size() != 3)
-  {
-    throw std::invalid_argument(name + "必须恰好有3个分量");
-  }
-  Eigen::Vector3d value;
-  for (std::size_t i = 0; i < 3; ++i)
-  {
-    value[static_cast<Eigen::Index>(i)] = readScalar(node[i], name);
-  }
-  return value;
-}
 
 // 输入：用户选择的YAML路径。输出：完整物理/数值配置及原始配置快照。
 // 只检查格式和字段；物理合法性由模型create负责，避免维护两套物理约束。
@@ -127,29 +92,7 @@ Result<DemoConfig> loadConfig(const std::string &path)
     {
       throw std::invalid_argument("profile不能为空");
     }
-    const auto model = root["model"];
-    out.model.mass_kg = readScalar(model["mass_kg"], "mass_kg");
-    const auto inertia = model["inertia_B_kgm2"];
-    if (!inertia.IsSequence() || inertia.size() != 3)
-    {
-      throw std::invalid_argument("inertia_B_kgm2必须是3×3行矩阵");
-    }
-    for (std::size_t i = 0; i < 3; ++i)
-    {
-      out.model.inertia_B_kgm2.row(static_cast<Eigen::Index>(i)) =
-          readVector3(inertia[i], "inertia_B_kgm2行").transpose();
-    }
-    out.model.linear_damping_Ns_per_m = readVector3(model["linear_damping_Ns_per_m"], "平移阻尼");
-    out.model.angular_damping_Nms_per_rad =
-        readVector3(model["angular_damping_Nms_per_rad"], "转动阻尼");
-    out.model.added_mass_linear_kg =
-        readVector3(model["added_mass_linear_kg"], "added_mass_linear");
-    out.model.added_mass_angular_kgm2 =
-        readVector3(model["added_mass_angular_kgm2"], "added_mass_angular");
-    out.model.gravity_mps2 = readScalar(model["gravity_mps2"], "gravity_mps2");
-    out.model.buoyancy_force_N = readScalar(model["buoyancy_force_N"], "buoyancy_force_N");
-    out.model.buoyancy_center_B_m = readVector3(model["buoyancy_center_B_m"], "浮心位置");
-    out.model.full_submergence_z_W_m = readScalar(model["full_submergence_z_W_m"], "完全浸没上界");
+    out.model = readModelParams(root["model"]);
     out.quaternion.norm_tolerance = readScalar(root["quaternion"]["norm_tolerance"], "范数容差");
     out.quaternion.min_norm = readScalar(root["quaternion"]["min_norm"], "范数下界");
     out.integration.sample_period_s =

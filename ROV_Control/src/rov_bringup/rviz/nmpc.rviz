@@ -1,0 +1,45 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Fixed Frame: map
+    Frame Rate: 20
+    Background Color: 40; 40; 40
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Plane: XY
+      Cell Size: 0.1
+      Plane Cell Count: 40
+    - Class: rviz_default_plugins/Path
+      Name: Reference
+      Enabled: true
+      Color: 40; 200; 80
+      Topic:
+        Value: /nmpc_view/planned_path
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/Path
+      Name: Feedback
+      Enabled: true
+      Color: 255; 180; 30
+      Topic:
+        Value: /nmpc_view/actual_path
+    - Class: rviz_default_plugins/Path
+      Name: Prediction
+      Enabled: true
+      Color: 70; 170; 255
+      Topic:
+        Value: /nmpc_view/predicted_path
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 3
+      Focal Point: {X: 2.2, Y: 2.1, Z: -0.5}
+      Pitch: 1.1
+      Yaw: 0.5
+Window Geometry:
+  Width: 1100
+  Height: 800

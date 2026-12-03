@@ -1,0 +1,39 @@
+# 第2批：纯数值斜向到点。物理参数沿用第1批；世界重力单独覆盖，浮力仍用原值。
+model_file: hippo_prediction_demo.yaml
+gravity_mps2: 9.80
+plant_surge_damping_factor: 1.0
+max_thruster_command: 0.4
+horizon: 30
+sample_period_s: 0.05
+substeps: 4
+tracking_scale: [0.05, 0.04, 0.08726646259971647, 0.10] # m、m/s、rad、rad/s
+tracking_weight: [1, 1, 1, 1]
+input_scale: [2, 0.020, 0.14, 0.14] # Fx[N]、Mx/My/Mz[N·m]
+change_scale: [1, 0.010, 0.070, 0.070]
+input_weight: [0.2, 0.2, 0.2, 0.2]
+change_weight: [1, 1, 1, 1]
+terminal_weight: 1
+defect_tolerance: [1.0e-6, 1.0e-6, 1.0e-6, 1.0e-6]
+force_tolerance_N: 1.0e-6
+solver_tolerance: 1.0e-7
+max_iterations: 100
+cpu_budget_s: 3.0
+expand_functions: false # 原图保留为基准；第3批对照另选true，不改变数学问题。
+scheduled_execution: false # true：旧输入先保持一周期，新计划在下一边界发布。
+compute_budget_ms: 45.0 # scheduled_execution的提交预算，原离线模式仍按50ms计超期。
+enforce_deadline: false
+initial_p_W_m: [2, 2, -0.5]
+initial_rpy_deg: [5, -5, 0]
+goal_displacement_W_m: [0.40, 0.15, 0]
+min_W_m: [1, 1, -1]
+max_W_m: [3, 3, -0.15]
+stop_origin_z_W_m: -0.15 # 实际反馈的机体原点停试高度，与预测浮心边界分别检查
+move_s: 12
+hold_s: 3
+v_max_mps: 0.10
+a_max_mps2: 0.10
+accept_window_s: 2
+accept_xy_m: 0.025
+accept_speed_mps: 0.015
+accept_angle_deg: 3
+trace_cycle: 90

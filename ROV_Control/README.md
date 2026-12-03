@@ -2,7 +2,7 @@
 
 自研 ROV 规划与控制学习工程。算法、节点、测试使用 C++；自有启动文件统一为 XML 内容、`.launch` 后缀。
 
-## 1. 系统目标与当前进度（2026-11-16）
+## 1. 系统目标与当前进度（2026-12-02）
 
 | 部分 | 当前状态 |
 |---|---|
@@ -13,7 +13,7 @@
 | 逐电机开环工具 MotorProbeNode | 已实现；软件接线验证与使用说明见 §11，尚未连接本项目真机 |
 | USTROV 真机手柄开环 | 10-27 用户报告 lab 经网线连接 Pi，运行 core + joystick 完成开环操作；本次源码核对与接入边界见 §14 |
 | 视觉基础 | 湿标定候选K/D及Pi单标签PnP已跑通；97帧记录见§13.13。0.3.0只读ROS接口已实现、23项软件测试通过；修复采集配置后用户确认RViz显示ID16并收到有效camera_pose，跨机视觉链已运行。测频含主动遮挡，持续可见帧率未单测。机体融合进度见§13.17，视觉控制尚未接入；视觉部署见§13.15 |
-| 联合NMPC | 第1批13状态模型、RK4、给定输入预测已实现，17项新测试与31项回归通过；使用和Gazebo短时对照见§15。优化器及联合NMPC闭环待第7/9轮 |
+| 联合NMPC | 第1批13状态模型、RK4、给定输入预测已实现，17项新测试与31项回归通过；使用和Gazebo短时对照见§15。第2批优化器已完成四输入名义数值闭环；300周期通过跟踪验收，300次超过50 ms，复现见§16。第3批ROS执行管理、时序预测和Gazebo只算已交付，见[§17](#nmpc-ros-implementation)。20Hz计算预算仍未达到，Gazebo控制输出待验收 |
 | 真机自动闭环 | 尚未实现/验收；当前用户设备仍为手柄开环与只读状态链 |
 | 机体视觉与IMU/压力融合 | 已实现并由用户在Pi/lab运行；11-09压力/倾斜对齐通过，放宽参数已确认生效但仍未READY/home，随后发生IMU缺口故障。已补充诊断v2和首次故障保留，14项融合测试通过，待lab部署取具体阻塞数值，详§13.18 |
 
@@ -553,7 +553,7 @@ ros2 bag record -o "log/point_$(date +%Y%m%d_%H%M%S)" --include-unpublished-topi
 
 三个包编译通过；60个GTest全部通过，colcon连同7个CTest入口汇总为67项、零失败。新增7个core用例和3个ROS接口用例。初轮ROS测试fixture初始化早于rclcpp::init导致3个用例失败，已修正初始化顺序并完整重测通过，失败日志保留。新XML入口的--show-args与实际启动均通过。
 
-证据保存在被Git忽略的`log/point_validation/`：`bag_first`/`bag_final`、两份CSV和`results_first.txt`/`results_final.txt`；失败构建/测试也保留在colcon日志。正式C++回归源码保留；一次性验收客户端、脚本及其专用编译目录已清理。没有新增重复阶段.md，现行函数设计已合并入总体设计。
+证据保存在被Git忽略的`log/point_validation/`：`bag_first`/`bag_final`、两份CSV和`results_first.txt`/`results_final.txt`；试验现象见本节；可再生的测试日志已于11-30清理。正式C++回归源码保留；一次性验收客户端、脚本及其专用编译目录已清理。没有新增重复阶段.md，现行函数设计已合并入总体设计。
 
 两个bag均已读取元信息：首轮231299条、最终94745条，均为10类话题。最终bag因话题发现漏录首个goal，共9条目标消息；首轮10条。最终首段依据节点目标日志、诊断与CSV核对，不将该bag称为无遗漏记录；上述使用命令已补提前订阅选项。退出最终场景时，上游bridge再次出现-11、spawner删除模型超时；自研节点正常退出。与此前B阶段一样，这是上游退出路径问题，尚未修复，不影响本次运行阶段的目标验收结论。
 
@@ -2066,3 +2066,314 @@ CSV每行对应一个预测节点；该行的输入控制从此节点到下一�
 本次尝试过C1幅值0.3，其单桨指令0.075落在模型死区内，因此不作为有效非零受力验证；随后按上述已验证幅值重做。初次切换后台节点时有命令源重叠，启动请求被原门控拒绝；退出旧节点并重新记录后才得到四组FINISHED数据。失败尝试原记录保留，与正式对照分开。
 
 当前交付结论：模型/积分数学组件和可复现预测示例已完成；零输入参数偏差已定位，四轴短时对照得到具体误差和停桨开放问题。后续代价/约束教学可以继续，以本批代码作为数值参考；进入联合NMPC仿真验收前继续处理模型匹配，不把本批结果写成控制性能或稳定性证明。
+
+<a id="nmpc-nominal-run"></a>
+
+## 16. 第2批联合 NMPC · 独立 C++ 数值闭环（2026-11-30）
+
+**已在 WSL Ubuntu 24.04 的独立数值被控体完成 300 个周期。** 末两秒水平位置误差最大 2.592 mm，满足本任务的 25 mm 目标。全部周期耗时超过拟定的 50 ms 截止，需在 ROS/Gazebo 执行接入前处理。第1批回答“给定输入将如何运动”，第2批新增“根据反馈选择一列输入、验收、执行第一步、获取新反馈”。这里的实际反馈来自数值被控体，名义组的参数和预测模型相同。第1批在 Gazebo 停桨时观测到的滚转偏差仍见 §15.5。
+
+### 16.1 文件、函数与职责
+
+| 在哪里看 | 哪些计算在这里发生 |
+|---|---|
+| [第1批模型和积分](src/rov_control_core/src/prediction) | `HippoDynamics::evaluate()` 给瞬时导数，`Rk4Predictor::step()` 推一个区间，`rollout()` 给定输入后推整窗。第2批复用它们构造初猜和独立复核；数值被控体持有自己的预测器 |
+| [nmpc_problem.cpp](src/rov_control_core/src/nmpc/nmpc_problem.cpp) | `buildStepFunction()` 构造同一 RK4 映射的可微表达式。`buildProblem()` 一次性建目标与约束，`packParameters()` 每周期填写反馈、上一施加输入、31个参考。每个参考取世界水平位置和速度、wxyz 参考姿态、三轴参考角速度 |
+| [ipopt_backend.cpp](src/rov_control_core/src/nmpc/ipopt_backend.cpp) | `create()` 创建 CasADi 的 IPOPT 插件实例。`solve()` 收周期参数及整窗初猜，返回候选向量、目标值、退出状态、迭代数、可用残差和耗时 |
+| [nonlinear_mpc.cpp](src/rov_control_core/src/nmpc/nonlinear_mpc.cpp) | `compute()` 调打包、`makeInitialGuess()`、后端和 `validateCandidate()`。只接受收敛并通过物理复算的请求。`commitApplied()` 接执行回执后才更新历史，`reset()` 使旧计划失效。三组公共接口声明在 [nmpc 头文件目录](src/rov_control_core/include/rov_control_core/nmpc) |
+| [hippo_nmpc_demo.cpp](src/rov_control_core/examples/hippo_nmpc_demo.cpp) | `loadScenario()` 读配置，`runScenario()` 拿反馈、采参考、调用控制器、分配，再把 `achieved` 交给数值被控体。`printSummary()` 给出保持误差、浸没余量、推力和周期耗时统计。`--trace` 在终端逐周期显示13维预测与反馈、输入、桨力/油门和求解诊断 |
+| [闭环 YAML](src/rov_control_core/config/hippo_nmpc_demo.yaml) 与 [示例解析](src/rov_control_core/include/rov_control_core/io/model_yaml.h) | YAML 给任务、尺度、容差、截止模式和被控体阻尼倍率。`readModelParams()` 等从原预测示例提取，两个入口共读原物理字段。第1批原入口复跑得到31状态、480次模型评估 |
+| [CMake](src/rov_control_core/CMakeLists.txt) 与 [正式回归用例](src/rov_control_core/test/test_hippo_nmpc.cpp) | `ROV_CORE_BUILD_NMPC=ON` 启用可选库、运行器和 NMPC 正式测试。原 Eigen 核心可独立构建。6项新增用例及原48项通过，共5个 CTest 入口 |
+
+首版实际选择31个13维状态与30个四维输入，共523个标量。初态与段间连续性形成403个等式。用同一分配矩阵反算得到120条缩放前的双边单桨约束。每段4个 RK4 子步、每个子步5个浮心采样，整窗还检查600个浸没余量。控制器可通过 `reset()/commitApplied()` 追溯第一步变化惩罚使用的输入及来源。
+
+### 16.2 复现构建和运行
+
+本机使用 Ubuntu 24.04、GCC 13.3、CMake 3.28.3、Eigen 3.4.0、原生 CasADi 3.7.2、Ubuntu IPOPT 3.11.9（3.11.9-2.3build4），链接顺序版 MUMPS 5.6.2。已有 WSL 用户前缀 `~/.local/opt/casadi-3.7.2`。在 **Ubuntu-24.04 的 Bash 终端**运行下列命令。编译目录放在项目树外。
+
+```bash
+cd /mnt/c/DeskFiles/MPC-Mamba/Control_Sys_AUV/ROV_Control
+cmake -S src/rov_control_core -B /tmp/rov-nmpc-b-nov30 \
+  -DCMAKE_BUILD_TYPE=Release -DROV_CORE_WITH_AMENT=OFF \
+  -DROV_CORE_BUILD_NMPC=ON -DBUILD_TESTING=ON \
+  -DCMAKE_PREFIX_PATH="$HOME/.local/opt/casadi-3.7.2"
+cmake --build /tmp/rov-nmpc-b-nov30 -j8
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+ctest --test-dir /tmp/rov-nmpc-b-nov30 --output-on-failure
+/tmp/rov-nmpc-b-nov30/hippo_nmpc_demo --config src/rov_control_core/config/hippo_nmpc_demo.yaml
+```
+
+默认打印第0周期、第90周期及汇总，追加 `--trace` 可读所有周期。更换机器需先提供上述 CasADi/IPOPT 开发库。本次在 Ubuntu 安装 `coinor-libipopt-dev`，从 [CasADi 官方 3.7.2 源码](https://github.com/casadi/casadi/releases/tag/3.7.2) 构建，所用选项如下。以下命令在**已解压的 CasADi 3.7.2 源码目录**中运行。
+
+```bash
+cmake -S . -B /tmp/casadi-3.7.2-build -DCMAKE_BUILD_TYPE=Release \
+  -DWITH_IPOPT=ON -DWITH_EXAMPLES=OFF -DWITH_BUILD_REQUIRED=OFF \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local/opt/casadi-3.7.2"
+cmake --build /tmp/casadi-3.7.2-build -j8
+cmake --install /tmp/casadi-3.7.2-build
+```
+
+本机也验证了 Jazzy ament 可选目标的构建、安装和可执行入口发现。数值实验本身直接运行上面的 C++ 程序。独立用户前缀用于已安装的 ament 程序时，运行环境的库搜索路径需包含该前缀的 `lib`。
+
+### 16.3 从手算到闭环的实测
+
+| 核验项 | 本次结果 |
+|---|---|
+| 固定前向8 N，目标滚转0.040 N·m | IPOPT 最优滚转 0.0255839999994 N·m。四桨为 (1.3604, 2.6396, 1.3604, 2.6396) N，与手算活跃边界一致 |
+| 两步无量纲二次题 | 无界解 (0.6, 0.2)，有界解 (0.39999999999, 0.29999999997)。首步被限制后第二步也改变 |
+| 数值一致性与拒绝路径 | 零输入、四轴脉冲和耦合近边界点的符号/Eigen 单步及浸没余量对照通过。13个状态和4个输入方向的导数通过中心差分对照。另验证历史输入、终端参考、四元数跳号、单桨越界、非有限值、过期命令、复位及超期 |
+| 名义工况 | 世界初值 (2,2,−0.5) m，滚转 +5°、俯仰 −5°、偏航0°，线/角速度与上一输入全零。目标为向世界左前平移 (0.40,0.15) m，参考航向约20.56°。12 s 五次时间律加3 s 保持；预测时域1.5 s，采样0.05 s。权重、重力9.80 m/s²、独立浮力22.887711 N等见 YAML 和第1批模型配置 |
+| 末2 s 每个反馈点（含终点） | 最大水平位置误差 0.002592225 m（要求≤0.025），最大水平速度 0.0000124761 m/s（要求≤0.015）。滚转、俯仰、偏航最大绝对误差分别 0.000827°、0.000096°、0.000622°（各要求≤3°） |
+| 执行和模型域 | 完成300次。整窗最大需求0.598152 N/桨（上限2.6396 N），最小预测浮心浸没余量0.154499 m。最终世界位置 (2.400905, 2.147571, −0.285356) m，机体原点上浮约0.215 m。本任务只监测深度 |
+| 提交截止试验 | 同一配置只把 `enforce_deadline` 改为 true，首周期在提交前测得162.71 ms，超过50 ms，拒绝第一步并停试，进程返回1 |
+
+最后一次 Release 离线名义运行中，参考采样到提交第一步的耗时如下，单位 ms。用同一单调时钟测量，包含首次冷启动；每一行单独计算分位数。终端输出与数值被控体推进位于计时区间之后。
+
+| 计时区间 | 中位数 | 95分位 | 最大值 |
+|---|---:|---:|---:|
+| 准备参考、参数与初猜 | 0.042 | 0.050 | 0.400 |
+| IPOPT 后端调用 | 104.068 | 187.995 | 483.887 |
+| 复核与分配等其余执行前工作 | 0.042 | 0.050 | 0.293 |
+| 整个提交周期 | **104.149** | **188.076** | **483.970** |
+
+300/300 次超过50 ms。当前主要耗时在求解调用。离线试验按逻辑时间推进，因此可同时观测到跟踪验收通过与实时截止未满足。第8轮先按单项变化对照轨迹，时序改进同样需复测提交耗时。
+
+### 16.4 跟读实际第90个编号周期（任务时刻4.50 s）
+
+| 顺序 | 函数和实际数据 |
+|---|---|
+| 1 | `runScenario()` 取世界位置 (2.110856, 2.038884, −0.436454) m。`sampleHorizon()` 产生31个参考，本时刻水平参考 (2.110083, 2.041281) m，6.00 s 的窗末参考 (2.20, 2.075) m |
+| 2 | `packParameters()` 填入上次施加 (0.339018, 0.00006493, 0.00121795, −0.00001361)。`makeInitialGuess()` 平移上次已执行计划，从本次反馈重推状态。四输入依次为机体前向力[N]和滚转、俯仰、偏航力矩[N·m] |
+| 3 | `IpoptBackend::solve()` 迭代3次，返回 `Solve_Succeeded`，目标值0.292947，原始残差约8.88×10⁻¹⁶，对偶残差约3.05×10⁻⁸。`validateCandidate()` 全窗复核通过后，第一步请求为 (0.341140, 0.00006088, 0.00124067, −0.00001289) |
+| 4 | `allocate()` 给四桨 (0.088332, 0.091282, 0.079194, 0.082332) N，缩放系数1，分配后合力/矩与请求一致。`plant.step()` 只用这一组推进至4.55 s。`commitApplied()` 更新执行历史 |
+| 5 | 上一窗第一步预测与新反馈的世界位置在显示精度内同为 (2.113618, 2.039911, −0.435732) m。名义组的被控体和控制器使用相同物理参数。本周期求解100.607 ms，提交前合计100.693 ms。下一周期读取被控体产生的新反馈 |
+
+本轮清理了 `ROV_Control` 内可再生成的 CTest 结果、colcon 测试日志与链接、测试二进制/对象和旧试验进程号。保留可执行回归的正式 C++ 源码、实验原始记录与 §10 的历史验收证据。第8轮的实测对照见下节。
+
+<a id="nmpc-round8"></a>
+
+### 16.5 第8轮 · 用单项变化诊断闭环（2026-11-30）
+
+同一份 Release 可执行文件依次跑五组，每组从 §16.3 的初态重新开始，独立运行 300 个 50 ms 逻辑周期。名义组在本轮重跑。每个变体都从名义配置只改一行，名义 YAML 保持原值。完全浸没检查、四个积分子步、参考轨迹、验收阈值与 §16.2 的线程数一致。为比较整段轨迹，五组都用离线模式，逐周期计实际提交前耗时。
+
+本轮复用第2批程序，目的是分别观察模型失配、推进器硬边界、代价权重和预测时域怎样改变结果，没有新增控制功能。运算在本机 Windows 的 WSL Ubuntu 24.04 中执行，使用 CPU；本机处理器核查为 Intel Core Ultra 9 285K。求解链接顺序版 MUMPS，并设置 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1`，未使用 RTX 5080 或树莓派算力。
+
+**50 ms 的含义和超期处理。** 五组均为 `enforce_deadline: false`，达到或超过50 ms只计数，不因超期丢弃结果。`hippo_nmpc_demo.cpp::runScenario()` 先等待求解和检查完成，再调用 `plant.step()` 将数值被控体推进0.05 s；求解期间被控体不前进。例如计算用104 ms，随后仍只推进50 ms的模拟时间。300步覆盖15 s模拟时间，实际运行时间更长。因此表中的跟踪误差没有计入真实机器人在等待求解期间继续运动的影响。`cpu_budget_s: 3.0` 对应 IPOPT 内部 CPU 时间上限，与50 ms提交截止是两个设置。将 `enforce_deadline` 设为 true 时，程序在提交前拒绝超期结果并结束本次试验，已有首周期拒绝记录见 §16.3；当前运行器没有实现超期后继续控制的回退策略。
+
+| 相对名义组的唯一改动 | 全程水平位置误差 RMS [mm] | 末2 s 最大水平误差 [mm] | 整窗最大单桨需求 [N] | 提交耗时中位数 / 95分位 / 最大 [ms] | 达到或超过50 ms |
+|---|---:|---:|---:|---:|---:|
+| 名义，前向阻尼5.39 N·s/m，桨指令上限0.40，30段 | 2.343 | 2.592 | 0.598152 | 103.79 / 184.96 / 476.89 | 300/300 |
+| 仅被控体前向阻尼乘1.30，控制器仍用5.39 | 4.374 | 2.658 | 0.598152 | 128.73 / 158.90 / 316.81 | 300/300 |
+| 单桨指令上限0.40→0.18，优化器与分配器共用 | 2.906 | 3.147 | 0.388153 | 103.40 / 158.43 / 255.79 | 300/300 |
+| 偏航力矩变化权重1→4，其余三项仍为1 | 2.381 | 2.635 | 0.619836 | 103.94 / 186.25 / 300.26 | 300/300 |
+| 预测段数30→10，采样间隔仍为0.05 s | 9.479 | 11.323 | 0.586436 | 40.39 / 62.29 / 156.05 | 62/300 |
+
+RMS 为均方根。每个周期取同一任务时刻的世界水平反馈与参考，算两者之间的距离，平方后对 300 个周期取平均再开方（0 至 14.95 s）。末2 s 指标使用被控体推进后的反馈，含15.00 s 终点。五组都完成300次求解与执行并通过 §16.3 的位置、速度与姿态验收，所有已执行步的分配比例均为1。表中耗时来自各组单次运行。
+
+**同一周期看出模型失配。** 在任务 4.50 s，下面的预测和反馈都指向 4.55 s。前向速度取状态向量中机体系线速度的第一个分量。请求力取本步、沿机体前向；两组都用该组分配后的输入推进被控体。
+
+| 4.50 s 作计划 | 起点前向速度 [m/s] | 前向请求 [N] | 下一步预测 [m/s] | 下一步反馈 [m/s] | 预测减反馈 [mm/s] |
+|---|---:|---:|---:|---:|---:|
+| 名义 | 0.058673 | 0.341140 | 0.059185 | 0.059185 | 0（日志精度内） |
+| 仅被控体阻尼 +30% | 0.057303 | 0.427273 | 0.059726 | 0.057824 | +1.902 |
+
+阻尼组的被控体实际系数为 7.007 N·s/m。按该组起点速度估算，它比预测模型多承受约 (7.007−5.39)×0.057303 = 0.093 N 的反向力，因此前向速度预测偏高。4.55 s 读取较慢的新反馈后，下一次求解给出 0.430210 N。整次运行中，一步前向速度的“预测减反馈”均方根为 1.246 mm/s。留意这种诊断与打靶复核的区别：复核使用控制器自己的名义模型，一条计划可以满足它的动力学等式，同时对被控体的速度有系统偏差。
+
+**同一起点看出硬约束和代价惩罚的区别。** 初始反馈和上一施加输入在各组完全相同。名义组第一步的四桨力为 (−0.597109, +0.598152, −0.118981, +0.115044) N。指令上限0.18经现有静态推力曲线折算为每桨 ±0.388153 N。限桨组实际选出的第一步为 (−0.388153, +0.388153, +0.089396, +0.088389) N。0、1号桨到界，2、3号桨也随整条计划重新选择。以距边界不超过 0.000001 N 计，实际执行的第0至4号周期各有桨到界，此后295周期均有余量。五次到界都发生在分配比例1时，能从日志区分“优化已考虑硬界”和“分配器事后缩放”。
+
+单独将偏航力矩变化权重改为4时，相同大小的偏航力矩改变量在代价中计为原来的4倍。首步从零开始，偏航力矩由名义组 0.065931 降至 0.050396 N·m。到 0.50 s，偏航误差由 12.42° 变为 12.57°。这一权重调的是每步偏航动作的平滑程度，整窗单桨峰值仍从 0.598152 升至 0.619836 N。
+
+当前没有引入松弛变量的软约束。`nmpc_problem.cpp::buildProblem()` 的决策向量只含预测状态和输入；`trackingCost()` 与 `cost += ...` 构造跟踪、输入幅值、输入变化和终端代价，`constrain(...)` 构造初态、动力学、单桨范围与浸没硬约束。学习路线 §0.15 的误差带加松弛量是教学例子，未进入实现；2.5 cm仍是闭环末段验收指标。增大变化权重属于调节代价，不会生成允许放宽的变化率上限。
+
+**短时域的取舍。** 只改预测段数把前视从1.50 s缩到0.50 s。逻辑时间节点仍按0.05 s间隔排列，单次求解的时间预算相同；实际求解耗时由表中计时给出。末段精度下降，95分位耗时仍超过50 ms。进入第9轮时保留30段作为名义比较基准，短时域作为测时对照。两种结果均需在接执行前按总耗时和有效期处理超期。
+
+**复现。** 在 WSL Ubuntu 24.04 Bash 的 `ROV_Control` 目录运行。完整参数来自原 YAML，每组使用同一个临时构建与模型文件，退出子 shell 时清理。命令默认显示概要，在程序命令末尾加 `--trace` 可逐周期查看上表数据。位置单位 m，机体前向力 N，三轴力矩 N·m。
+
+```bash
+(
+  set -eu
+  cfg=src/rov_control_core/config
+  trial=$(mktemp -d /tmp/rov-r8.XXXXXXXX)
+  trap 'rm -rf -- "$trial"' EXIT
+  cp "$cfg/hippo_prediction_demo.yaml" "$trial/"
+  cp "$cfg/hippo_nmpc_demo.yaml" "$trial/nominal.yaml"
+  sed 's/^plant_surge_damping_factor: 1.0$/plant_surge_damping_factor: 1.3/' "$trial/nominal.yaml" > "$trial/damping.yaml"
+  sed 's/^max_thruster_command: 0.4$/max_thruster_command: 0.18/' "$trial/nominal.yaml" > "$trial/limit.yaml"
+  sed 's/^change_weight: \[1, 1, 1, 1\]$/change_weight: [1, 1, 1, 4]/' "$trial/nominal.yaml" > "$trial/smooth.yaml"
+  sed 's/^horizon: 30$/horizon: 10/' "$trial/nominal.yaml" > "$trial/short.yaml"
+  cmake -S src/rov_control_core -B "$trial/build" -DCMAKE_BUILD_TYPE=Release \
+    -DROV_CORE_WITH_AMENT=OFF -DROV_CORE_BUILD_NMPC=ON -DBUILD_TESTING=OFF \
+    -DROV_CORE_BUILD_PREDICTION_DEMO=OFF -DCMAKE_PREFIX_PATH="$HOME/.local/opt/casadi-3.7.2"
+  cmake --build "$trial/build" --target hippo_nmpc_demo -j8
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  for case_name in nominal damping limit smooth short; do
+    echo "$case_name"
+    "$trial/build/hippo_nmpc_demo" --config "$trial/$case_name.yaml"
+  done
+)
+```
+
+<a id="nmpc-ros-implementation"></a>
+
+## 17. 第3批NMPC：执行时序、后台求解与ROS接入（2026-12-02）
+
+本批经用户“开始执行”确认，按总体设计§7.5实现。**三个代码批次均已交付；20Hz计算预算和NMPC Gazebo控制闭环尚未通过验收。** 本轮完成构建、正式回归、带等待的数值闭环、真实Gazebo只算和停止联调。配置仍为13状态、四输入、0.05s×30段、每段4个RK4子步；目标、权重、动力学等式及单桨硬约束沿用第2批，未新增松弛变量软约束。
+
+### 17.1 三批代码分别解决什么
+
+| 批次 | 问题 | 主要接口 |
+|---|---|---|
+| 第1批：运动预测 | 已知当前状态和输入，接下来如何运动？ | `packState → HippoDynamics::evaluate → Rk4Predictor::step/rollout` |
+| 第2批：选择输入 | 哪一串输入满足模型和限制，同时使跟踪、用力、变化率的总代价更小？ | `buildProblem → IpoptBackend::solve → NonlinearMpc::compute`，整窗复核后得到候选第一步 |
+| 第3批：执行管理 | 机器人在计算期间继续运动，这份候选何时能执行？停止是否会被求解阻塞？ | `predictAtApplyTime → NmpcWorker → acceptResult → publishCommand → commitApplied` |
+
+第3批复用状态适配、home、直线路径、五次参考、13维模型、RK4、NMPC与Hippo分配器。新节点代替原PD节点取得发布权；两个控制节点不可同时启动。外部USTROV仅作为已安装的仿真依赖，源文件未修改。本入口只接受`use_sim_time=true`。
+
+```text
+ROS单线程：Odometry → onOdometry → 最新RobotState/源时间
+                                   │
+home目标 → onGoal → 固定轨迹         │     已发布时间＋分配后输入估计
+                                   └──────────────┬───────────────┘
+                                     makeJob / predictAtApplyTime
+                                                 ↓
+                                 NmpcJob：执行起点＋31参考＋任务/周期
+                                                 ↓ 单槽信箱
+后台单线程：                    reset/发布回执 → compute → NmpcReply
+                                                 ↓ 单槽信箱
+ROS单线程：                     acceptResult：结果、耗时、分配检查
+                                                 ↓ 提前返回先等待
+                  publishCommand：同一时刻的起点偏差＋编号＋有效期检查
+                                                 ↓
+                  sendMotors → Gazebo桥 → 新反馈
+                       └→ recordInput → acknowledge → 后台commitApplied
+```
+
+这里的ROS线程负责执行许可；后台线程只拥有一个`NonlinearMpc`对象。线程分离使状态/停止回调能继续工作，求解时间仍由真实CPU计算决定。
+
+### 17.2 文件与函数级读法
+
+以下路径相对于本目录。新增`.h/.cpp`和正式测试沿用中文注释与现有排版。参数在启动时读取，运行中修改被拒绝，需停止后重启。
+
+| 文件 | 主要改动 |
+|---|---|
+| [execution_timing.h](src/rov_control_core/include/rov_control_core/nmpc/execution_timing.h)、[execution_timing.cpp](src/rov_control_core/src/nmpc/execution_timing.cpp) | 普通C++时间对齐和提交检查，无ROS对象、线程或内部历史 |
+| [nmpc_worker.h](src/rov_control_ros/include/rov_control_ros/nmpc_worker.h)、[nmpc_worker.cpp](src/rov_control_ros/src/nmpc_worker.cpp) | 独立求解线程、单槽任务/结果/回执、停止代号 |
+| [nmpc_node.h](src/rov_control_ros/include/rov_control_ros/nmpc_node.h)、[nmpc_node.cpp](src/rov_control_ros/src/nmpc_node.cpp) | ROS状态/目标/时钟、输出权、发布时间、运行检查、服务和显示 |
+| [nmpc_parameters.cpp](src/rov_control_ros/src/nmpc_parameters.cpp)、[nmpc_main.cpp](src/rov_control_ros/src/nmpc_main.cpp) | 固定配置读取校验；单线程executor；退出时先归零再等后台结束 |
+| [ipopt_backend.cpp](src/rov_control_core/src/nmpc/ipopt_backend.cpp)、[nmpc_problem.h](src/rov_control_core/include/rov_control_core/nmpc/nmpc_problem.h) | 可选`expand_functions`、函数求值/导数耗时统计；缺失统计用可选值，不伪造0 |
+| [hippo_nmpc_demo.cpp](src/rov_control_core/examples/hippo_nmpc_demo.cpp)、[数值配置](src/rov_control_core/config/hippo_nmpc_demo.yaml) | 增加`runScheduledScenario()`、初始化/周期/峰值内存记录，原数值模式继续可用 |
+| [model_yaml.h](src/rov_control_core/include/rov_control_core/io/model_yaml.h) | 从原示例头移到公共IO头，两个示例及ROS入口共用解析；消费者显式链接yaml-cpp，基础数学库不读文件 |
+| [ROS配置](src/rov_bringup/config/hippo_nmpc.yaml)、[nmpc.launch](src/rov_bringup/launch/nmpc.launch)、[hippo_nmpc.launch](src/rov_bringup/launch/hippo_nmpc.launch)、[RViz](src/rov_bringup/rviz/nmpc.rviz) | 默认只算；XML入口复用外部Gazebo/spawn，不启动PD或mixer；显示参考、反馈、预测 |
+| core/ros的CMake和ros/package.xml | 可选`ROV_CORE_BUILD_NMPC`、`ROV_ROS_BUILD_NMPC`；链接yaml-cpp/Threads，导出NMPC库；安装程序保留CasADi动态库路径 |
+| [执行数学测试](src/rov_control_core/test/test_nmpc_execution.cpp)、[节点测试](src/rov_control_ros/test/test_nmpc_node.cpp)、[后端回归](src/rov_control_core/test/test_hippo_nmpc.cpp) | 保留正式源码；覆盖时间分段、发布门槛、取消、失败、停止、只算和表达式一致性 |
+
+**初始化调用。** `main()`创建`NmpcNode`；构造函数依次调用`loadNmpcConfig()`、`HippoDynamics::create()`、`NonlinearMpc::create()`。后者通过第2批接口建立符号图和IPOPT对象。`NmpcWorker::operationsFor()`把同一个控制器的compute/reset/commit包装为三个调用入口，由后台串行使用。然后建立状态适配、订阅、服务、诊断和5ms墙钟定时器。配置文件、符号图和求解器不在每个控制周期重新创建。
+
+**反馈与目标。** `onOdometry(message)`调用`StateAdapter::convert()`，成功才保存`RobotState`和接收墙钟；源时间保留在state中。第一份有效反馈建立固定home并广播TF。`onGoal(message)`检查home坐标、水平目标、状态与命令源，调用`LinePathPlanner::plan()`和`QuinticTrajectory::create()`；成功才更换任务号和轨迹。执行模式先发零命令，等待零命令之后的新反馈；影子模式仅记录零输入假设。活动中不同目标被拒绝，同目标不重启。
+
+**优化输入。** `makeJob(apply_stamp_ns)`从当前缓存复制快照，`packState()`把世界线速度转为机体线速度，得到13维状态；`predictAtApplyTime()`从反馈源时间积分到计划发布时刻；`sampleHorizon()`按该时刻相对任务起点的时间采31个参考。`NmpcJob`保存原反馈、执行起点估计、源/执行时间、任务/周期以及steady计时起点。入信箱后后台不再读取ROS缓存。
+
+**时间对齐内部。** `predictAtApplyTime(model, feedback, source_time, history, target_time, max_span, max_step)`返回`PredictionStep`，包括13维状态、模型域余量和调用数。先检查历史覆盖源时间、记录递增、输入有限、四元数和完全浸没域，再沿输入变化时刻分段调用RK4。默认总跨度最多70ms，每积分子步不超过12.5ms。例如正式测试中的1kg理想物体，前20ms施加1N、后30ms施加3N，末速度0.11m/s、位移0.00215m，检验的是切段是否正确，不能把整个50ms都当成3N。
+
+**后台求解。** `submit(job)`只接受当前任务且信箱空闲的快照；`run()`先处理reset，再处理发布回执，再调用`compute()`。求解期间不持信箱锁，主线程仍可接收反馈与取消。`takeResult()`一次取走候选。`reset(task, input, source)`立即更新代号并清空待发结果；正在运行的IPOPT不被强制中断，返回时若代号已变就丢弃。只算任务每次明确以零输入假设冷启动，不把上一次影子计划当成执行历史。
+
+**候选接收。** `acceptResult(reply)`先检查任务/周期。执行模式要求核心整窗复核成功，再通过`HippoAllocator::allocate()`得到四桨力、8槽油门和合力矩估计；准备、求解、复核、分配及主线程接收所用墙钟合计必须小于45ms。通过后仅保存`candidate_`，还不发布。只算模式显示候选并记录耗时，随后请求下一份最新快照，始终不创建电机发布者。
+
+**边界发布。** `onTimer()`每5ms墙钟检查一次，控制边界仍每50ms仿真时间一次。`publishCommand()`把候选执行起点和最新反馈分别用旧输入推到同一个检查时刻，再交给`checkSubmission()`比较任务/周期、耗时、迟到、位置/姿态/速度偏差和分配缩放。默认起点误差门槛为0.01m、3°、0.02m/s、0.1rad/s；发布最多允许5ms调度迟到。发送前再读一次时钟，防止检查过程中越过窗口。
+
+**历史提交。** 通过后严格按`sendMotors → recordInput → acknowledge`顺序执行。`recordInput`保存真实调用发布的时间和`allocation.achieved`，来源标明“分配后施加估计、无推进器接收回执”；后台收到`PublishReceipt`才调用`commitApplied()`。这一步更新下一次首步变化率惩罚的历史输入以及热启动计划。尚未发送、超期或取消的候选不能提交。后台处理回执后才计算下一任务。
+
+**运行/停止。** `checkState()`检查源年龄20ms、接收/时钟停滞250ms、活动盒、停试高度及运动限制；`checkGraph()`拒绝其他命令发布者。`stopOutput()`使任务失效，执行模式发零并补发0.5s；故障锁存首因。`onReset()`要求归零和后台旧任务结束，清状态/时间历史而保留home；复位不自动恢复旧目标。`prepareShutdown()`先归零，主循环再处理650ms发送/回调，然后析构后台。停止不需要等待一次长求解结束。
+
+**显示和日志。** `publishDisplay()`每100ms发布参考路径、实际反馈路径和求解器预测路径；每个点保持自己的源/预测时间。`publishDiagnostics()`同时提供状态、任务号、周期号、IPOPT迭代数、耗时、拒绝数及输入来源。字段含义：`request_Fx_Mxyz`是候选请求；`candidate_allocated_Fx_Mxyz`是该候选分配后的合力矩；`estimated_applied_Fx_Mxyz`只从已经发布的历史取值。在只算模式下前两者可非零，最后一项仍是标注为假设的零输入。
+
+### 17.3 一次实际运行的数据流
+
+以下来自本轮`scheduled_execution=true, enforce_deadline=false`的名义数值运行，单位位置m、前向力N、三力矩N·m。该模式用于检验时间与历史衔接；它没有实时执行许可。
+
+| 数据 | 周期90的实测记录 |
+|---|---|
+| 反馈源绝对时间 | 4.50s |
+| 源反馈世界位置 | (2.108130108, 2.037836438, −0.4365190671) |
+| 等待期间的已施加输入 | (0.3390348218, 0.00004119552336, 0.001235418844, −0.00001346844237) |
+| 新计划执行绝对时间 | 4.55s |
+| `predictAtApplyTime`的执行起点位置估计 | (2.110867262, 2.038853680, −0.4357973567) |
+| NMPC请求经分配得到的新输入估计 | (0.3411559403, 0.00003854000775, 0.001257221872, −0.00001274872557) |
+| 本次计算墙钟 | 99.437798ms，超过45ms预算 |
+
+任务时间从首个新命令计划发布的0.05s起算。因此本例4.55s的执行起点对应参考相对时间4.50s，31个参考覆盖任务时间4.50–6.00s，绝对时间4.55–6.05s。参考、预测和实际反馈必须按同一时间比较。
+
+运行器在旧输入下把数值被控体推进到4.55s，其反馈位置与执行起点预测一致；这里控制模型与被控体相同。新输入用于后续区间，`commitApplied()`把它交给下一周期的变化率项。这个完整调用链在离线数学模式中通过了，但99.44ms的候选在ROS执行模式下会被拒绝。启用真实45ms截止检查的单独运行在第0周期即拒绝，见下一节。
+
+### 17.4 实际验证结果与结论
+
+**环境与构建。** 本机Intel Core Ultra 9 285K，Windows上的WSL Ubuntu24.04，ROS2 Jazzy，GCC13.3，CasADi3.7.2/IPOPT3.11.9、sequential MUMPS；OPENBLAS/OMP线程均设1。使用本机CPU，无GPU或远程算力。Release下core/ros/bringup构建通过，安装入口已实跑；首次安装运行发现CasADi库路径缺失，已用目标安装RPATH修复。三个包的构建、install、log均放唯一/tmp目录。
+
+**正式测试。** 核心6个CTest入口共59项、ROS6个入口共46项，最终全部通过；其中本批新增15项（展开一致性1、执行时序4、worker/节点10）。不包含未启用的PX4电机测试。覆盖：目标/约束/梯度/雅可比展开一致；分段输入积分；38ms通过、104ms拒绝；停止后旧结果作废；求解失败/NaN/错误任务/分配缩放拒绝；求解中停止仍响应；反馈或时钟停滞、时钟倒退、多命令源；只算无电机publisher且无执行提交。ROS测试使用明确标注的伪求解器和消息接收器；180ms求解阻塞时，停止响应和收到零命令均在40ms测试窗口内。测试夹具已先同步`/clock`再送Odometry，消除不同DDS通道乱序导致的偶发“未来2ms状态”，运行节点仍拒绝未来状态。
+
+**保持同一问题的求值模式比较。** 两组各300周期，都是原数值模式，不施加实时截止。跟踪误差及最终状态一致到本次打印精度。
+
+| 模式 | 初始化 | 周期耗时中位数 / 95分位 / 最大 | 峰值RSS | ≥50ms |
+|---|---:|---:|---:|---:|
+| 原模式 | 111.7ms | 105.03 / 187.58 / 477.88ms | 58.45MiB | 300/300 |
+| CasADi表达式展开 | 2157.4ms | 100.67 / 179.46 / 420.48ms | 779.82MiB | 300/300 |
+
+展开只略微缩短周期，初始化与内存代价明显增大，未达到45ms，默认`expand_functions=false`。原模式周期90中，约100.85ms的IPOPT调用里，约束雅可比求值21.87ms、拉格朗日函数Hessian求值62.83ms；这些来自后端实际提供的函数统计。它支持下一步优先研究导数求值加速；未被这些统计覆盖的时间不能直接全部归为线性分解。进一步编译求值/JIT、改变Hessian策略、acados或周期调整需要下一项函数设计，本批没有擅自改算法或缩短时域。
+
+**带等待数值闭环。** `scheduled_execution=true`新增一周期旧输入等待。关闭截止时300周期完成，最终绝对时间15.05s/任务时间15s；末2s最大水平误差2.624mm、水平速度0.000012474m/s，滚转/俯仰/偏航误差最大分别0.000837/0.0000952/0.000629°，通过原验收阈值。最小浸没余量0.153847m。周期中位数105.79ms，300/300超过45ms。**开启截止时第0周期实测163.83ms被拒绝，该候选执行0次**；数值被控体先在旧输入下推进到0.045s截止，再归零，程序按未完成任务返回失败。
+
+**真实Gazebo只算。** 采用隔离ROS域143和独立Gazebo分区，headless启动原Hippo。该启动使用外部默认(1.3,1.0,−0.5)m、航向约90°，不同于数值例子的(2,2,−0.5)m和±5°初始姿态；收到目标时记录实际反馈。最终复核的诊断累计36次候选，36次超过45ms，执行0次。输入home(0.40,0.15)m目标后，收到真实Odometry、IPOPT成功结果及诊断，`thruster_command`发布者0、订阅者1，发布步数0，停止服务成功。观察到只算期间机器人零推力被动上浮，预测路径只是候选。已验证消息/模型/求解/诊断接通；本批未开启Gazebo电机输出，因而没有Gazebo NMPC跟踪成绩。RViz配置及launch解析通过，本轮headless未验收桌面显示效果。
+
+### 17.5 构建、运行和查看
+
+在本机WSL Ubuntu24.04 Bash执行；使用已经安装的USTROV underlay和CasADi。其他机器按实际路径替换这两个前缀。下列子shell把构建和运行日志放/tmp，退出前先停止launch，再按解析后的精确路径清理。
+
+```bash
+(
+  set -e
+  cd /mnt/c/DeskFiles/MPC-Mamba/Control_Sys_AUV/ROV_Control
+  source /opt/ros/jazzy/setup.bash
+  source /home/twangdd/rov_sim/USTROV/ustrov_ws/install/setup.bash
+  trial=$(mktemp -d /tmp/rov-nmpc-run.XXXXXXXX)
+  cleanup() {
+    resolved=$(realpath -- "$trial")
+    case "$resolved" in
+      /tmp/rov-nmpc-run.*) rm -rf -- "$resolved" ;;
+      *) echo "路径检查失败，保留产物: $resolved" ;;
+    esac
+  }
+  trap cleanup EXIT
+  export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+  export ROS_DOMAIN_ID=143 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+  export ROS_LOG_DIR="$trial/ros-log" GZ_PARTITION="rov_nmpc_$(basename "$trial")"
+  colcon --log-base "$trial/log" build \
+    --base-paths src/rov_control_core src/rov_control_ros src/rov_bringup \
+    --packages-select rov_control_core rov_control_ros rov_bringup \
+    --build-base "$trial/build" --install-base "$trial/install" --parallel-workers 2 \
+    --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+      -DROV_CORE_BUILD_NMPC=ON -DROV_ROS_BUILD_NMPC=ON \
+      -DCMAKE_PREFIX_PATH="$HOME/.local/opt/casadi-3.7.2"
+  source "$trial/install/setup.bash"
+  ctest --test-dir "$trial/build/rov_control_core" --output-on-failure
+  ctest --test-dir "$trial/build/rov_control_ros" --output-on-failure
+  ros2 launch rov_bringup hippo_nmpc.launch \
+    start_gui:=false start_rviz:=false shadow_mode:=true
+)
+```
+
+上述launch运行时，第二个WSL终端发送目标、查看诊断/命令源并停止。只算测试使用同一ROS域；这里不需要新包的install，因为使用标准目标/服务及已有USTROV消息。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source /home/twangdd/rov_sim/USTROV/ustrov_ws/install/setup.bash
+export ROS_DOMAIN_ID=143 ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
+ros2 topic pub --once /uuv00/goal geometry_msgs/msg/PointStamped \
+  '{header: {frame_id: uuv00/home}, point: {x: 0.40, y: 0.15, z: 0.0}}'
+ros2 topic echo /uuv00/nmpc/diagnostics --once
+ros2 topic info /uuv00/thruster_command
+ros2 service call /uuv00/nmpc/stop std_srvs/srv/Trigger '{}'
+```
+
+有桌面时把第一终端`start_rviz`设true；颜色为参考绿、反馈黄、预测蓝。要复现带等待数值模式，在同一构建子shell中、启动launch之前复制原模型YAML和NMPC YAML到`$trial`，设置`scheduled_execution: true`，再运行`ros2 run rov_control_core hippo_nmpc_demo --config "$trial/scheduled.yaml" --trace`。`enforce_deadline: false`用于数学闭环，设true用于验证超期拒绝；后者当前预期返回失败。所有权重/模型/边界沿用§16配置，不能把关闭截止的通过结果当作实时通过。
+
+本轮临时构建、安装、性能日志、Gazebo日志及7份Windows临时执行脚本已清理，删除约103MiB任务产物；自建Gazebo/节点已退出，隔离域ROS CLI守护进程已停止。工程根目录没有残留build/install目录，原有实验记录保持原状，保留上表正式测试源码。下一项是按实测导数开销制定性能优化设计，随后完成50ms执行周期的Gazebo输出验收，再进入第10轮同任务PD比较和独立诊断。

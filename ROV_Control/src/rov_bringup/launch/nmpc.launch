@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- 独立NMPC入口，只连接无mixer/PD发布者的Hippo。影子模式不创建电机publisher。 -->
+  <arg name="vehicle_name" default="uuv00"/>
+  <arg name="start_rviz" default="true"/>
+  <arg name="shadow_mode" default="true"/>
+  <arg name="config_file" default="$(find-pkg-share rov_bringup)/config/hippo_nmpc.yaml"/>
+  <node pkg="rov_control_ros" exec="nmpc_node" name="nmpc" namespace="$(var vehicle_name)" output="screen">
+    <param from="$(var config_file)"/>
+    <param name="use_sim_time" value="true"/>
+    <param name="shadow_mode" value="$(var shadow_mode)"/>
+    <param name="model_file" value="$(find-pkg-share rov_control_core)/config/hippo_prediction_demo.yaml"/>
+    <param name="body_frame" value="$(var vehicle_name)/base_link"/>
+    <param name="home_frame" value="$(var vehicle_name)/home"/>
+  </node>
+  <node if="$(var start_rviz)" pkg="rviz2" exec="rviz2" name="nmpc_rviz" namespace="$(var vehicle_name)"
+        output="log" args="-d $(find-pkg-share rov_bringup)/rviz/nmpc.rviz">
+    <param name="use_sim_time" value="true"/>
+    <env name="QT_QPA_PLATFORM" value="xcb"/>
+    <remap from="/nmpc_view/planned_path" to="/$(var vehicle_name)/nmpc/planned_path"/>
+    <remap from="/nmpc_view/actual_path" to="/$(var vehicle_name)/nmpc/actual_path"/>
+    <remap from="/nmpc_view/predicted_path" to="/$(var vehicle_name)/nmpc/predicted_path"/>
+  </node>
+</launch>

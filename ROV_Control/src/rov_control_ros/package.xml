@@ -16,6 +16,7 @@
   <depend>std_srvs</depend>
   <depend>ustrov_control_msgs</depend>
   <depend>tf2_ros</depend>
+  <depend>yaml-cpp</depend>
   <!-- motor_probe 的可选构建依赖；纯仿真构建默认关闭对应 CMake 选项。 -->
   <depend>px4_msgs</depend>
   <test_depend>ustrov_core</test_depend>

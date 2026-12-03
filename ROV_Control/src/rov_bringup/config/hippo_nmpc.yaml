@@ -1,0 +1,41 @@
+# 第3批默认只算不输出。原模式目前未达到45ms计算预算，实测结果见README。
+/**:
+  ros__parameters:
+    world_frame: map
+    shadow_mode: true
+    horizon: 30
+    sample_period_s: 0.05
+    substeps: 4
+    expand_functions: false
+    gravity_mps2: 9.80
+    max_thruster_command: 0.4
+    tracking_scale: [0.05, 0.04, 0.08726646259971647, 0.10]
+    tracking_weight: [1.0, 1.0, 1.0, 1.0]
+    input_scale: [2.0, 0.020, 0.14, 0.14]
+    change_scale: [1.0, 0.010, 0.070, 0.070]
+    input_weight: [0.2, 0.2, 0.2, 0.2]
+    change_weight: [1.0, 1.0, 1.0, 1.0]
+    terminal_weight: 1.0
+    defect_tolerance: [0.000001, 0.000001, 0.000001, 0.000001]
+    force_tolerance_N: 0.000001
+    solver_tolerance: 0.0000001
+    max_iterations: 100
+    cpu_budget_s: 3.0
+    compute_budget_ms: 45.0
+    max_publish_lateness_s: 0.005
+    max_prediction_s: 0.070
+    max_state_age_s: 0.020
+    max_receive_gap_s: 0.250
+    max_position_error_m: 0.010
+    max_attitude_error_rad: 0.05235987755982989
+    max_velocity_error_mps: 0.020
+    max_angular_error_radps: 0.10
+    workspace_min_W: [1.0, 1.0, -1.0]
+    workspace_max_W: [3.0, 3.0, -0.15]
+    stop_origin_z_W_m: -0.15
+    max_actual_speed_mps: 1.0
+    max_tilt_rad: 0.4
+    max_angular_speed_radps: 2.0
+    move_s: 12.0
+    v_max_mps: 0.10
+    a_max_mps2: 0.10
