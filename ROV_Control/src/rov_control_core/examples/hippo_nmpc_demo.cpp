@@ -92,6 +92,9 @@ Scenario loadScenario(const std::filesystem::path &path)
   s.control.max_iterations = y["max_iterations"].as<int>();
   s.control.cpu_budget_s = number("cpu_budget_s");
   s.control.expand_functions = y["expand_functions"] ? y["expand_functions"].as<bool>() : false;
+  s.control.jit_functions = y["jit_functions"] ? y["jit_functions"].as<bool>() : false;
+  s.control.jit_working_directory =
+      y["jit_working_directory"] ? y["jit_working_directory"].as<std::string>() : "";
   s.control.max_command = number("max_thruster_command");
   s.model.gravity_mps2 = number("gravity_mps2");
   s.damping_factor = number("plant_surge_damping_factor");
@@ -147,6 +150,19 @@ bool printSummary(const Scenario &s, RunStats &stats)
                 << values[static_cast<std::size_t>(std::ceil(probability * values.size())) - 1];
     }
   };
+  const auto over_budget =
+      std::count_if(stats.total_ms.begin(), stats.total_ms.end(),
+                    [&](double value) { return value >= s.compute_budget_ms; });
+  std::cout << "计算预算[ms] " << s.compute_budget_ms << " 达到或超过预算 " << over_budget << "/"
+            << stats.total_ms.size() << "\n";
+#ifdef __linux__
+  rusage self{}, children{};
+  if (getrusage(RUSAGE_SELF, &self) == 0)
+    std::cout << "进程峰值RSS[KiB] " << self.ru_maxrss << "\n";
+  // gcc属于初始化子进程，单列其峰值，不能把它当成控制器的持续内存。
+  if (getrusage(RUSAGE_CHILDREN, &children) == 0)
+    std::cout << "初始化子进程峰值RSS[KiB] " << children.ru_maxrss << "\n";
+#endif
   std::cout << "完成周期 " << stats.total_ms.size() << "，超期 " << stats.late
             << "\n耗时[ms]    p50       p95       max\nIPOPT ";
   times(stats.solve_ms);
@@ -200,7 +216,8 @@ bool runScenario(const Scenario &s, bool trace_all)
   std::cout
       << "初始化[ms] "
       << std::chrono::duration<double, std::milli>(CycleClock::now() - initialization_start).count()
-      << " 表达式展开 " << s.control.expand_functions << std::endl;
+      << " 表达式展开 " << s.control.expand_functions << " 编译求值 " << s.control.jit_functions
+      << std::endl;
   RunStats stats;
   auto inside = [&](const AuvCtrlStateVector &x)
   { return contains(s.path.bounds, x.head<3>()) && x[2] < s.stop_origin_z_W_m; };
@@ -335,19 +352,13 @@ bool runScenario(const Scenario &s, bool trace_all)
     }
   }
   std::cout << "最终反馈p_W[m] " << cycle.state.head<3>().transpose() << "\n";
-#ifdef __linux__
-  rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage) == 0)
-  {
-    std::cout << "进程峰值RSS[KiB] " << usage.ru_maxrss << "\n";
-  }
-#endif
   return printSummary(s, stats);
 }
 // 与原离线模式分开：第k份计划在下个边界才发布，等待的一个周期确实使用旧输入。
 // 这里显式推进事件时间；deadline=false只用于验证该时序的数学闭环，不宣称实时率。
 bool runScheduledScenario(const Scenario &s, bool trace_all)
 {
+  const auto initialization_start = CycleClock::now();
   const auto model = checked(HippoDynamics::create(s.model, s.quaternion));
   auto plant_params = s.model;
   plant_params.linear_damping_Ns_per_m.x() *= s.damping_factor;
@@ -368,6 +379,10 @@ bool runScheduledScenario(const Scenario &s, bool trace_all)
   auto feedback = checked(packState(initial, s.quaternion));
   ControlInput held;
   requireOk(controller.reset(1, held, "时序模式开始时零输入"));
+  std::cout
+      << "初始化[ms] "
+      << std::chrono::duration<double, std::milli>(CycleClock::now() - initialization_start).count()
+      << " 编译求值 " << s.control.jit_functions << "\n";
   const double dt = s.control.integration.sample_period_s;
   const auto period_ns = static_cast<std::int64_t>(std::llround(dt * 1e9));
   const double finish = trajectory.duration() + s.hold_s;

@@ -1,10 +1,11 @@
 #include "rov_control_core/nmpc/ipopt_backend.h"
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 
 namespace rov_control_core
 {
-Result<IpoptBackend> IpoptBackend::create(const NlpProblem &problem, const NmpcConfig &c)
+Result<casadi::Dict> makeBackendOptions(const NmpcConfig &c)
 {
   try
   {
@@ -20,8 +21,58 @@ Result<IpoptBackend> IpoptBackend::create(const NlpProblem &problem, const NmpcC
     options["ipopt.tol"] = c.solver_tolerance;
     options["ipopt.bound_relax_factor"] = 0.0;
     options["ipopt.mu_strategy"] = "adaptive";
+    if (c.jit_functions)
+    {
+#ifdef __linux__
+      namespace fs = std::filesystem;
+      if (c.jit_working_directory.empty() || !fs::path(c.jit_working_directory).is_absolute())
+        throw std::invalid_argument("JIT需要专用临时目录的绝对路径jit_working_directory");
+      const auto directory = fs::canonical(c.jit_working_directory);
+      const auto relative = directory.lexically_relative(fs::canonical("/tmp"));
+      if (!fs::is_directory(directory) || relative.empty() ||
+          relative.begin()->string().rfind("rov-nmpc-", 0) != 0 ||
+          directory != fs::canonical(fs::current_path()))
+        throw std::invalid_argument("JIT的cwd必须等于/tmp/rov-nmpc-*内的专用运行目录");
+      // 3.7.2的NLP源码在cwd生成，编译路径由插件拼接为shell命令。
+      // 使用入口mktemp产生的简单路径；不接收空格、引号或shell元字符。
+      if (directory.string().find_first_not_of(
+              "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/_-.") !=
+          std::string::npos)
+        throw std::invalid_argument("JIT临时目录只能含字母、数字、/、_、-和.");
+      if (!casadi::Importer::has_plugin("shell"))
+        throw std::invalid_argument("当前CasADi没有shell编译插件");
+      options["jit"] = true;
+      options["compiler"] = "shell";
+      options["jit_cleanup"] = true;
+      options["jit_temp_suffix"] = true;
+      // source/object/library均在cwd。CasADi卸载时删除生成文件，入口在退出后清理目录。
+      // 完整30段问题用-O3首次编译超过14分钟；首版固定-O1控制启动成本。
+      // 保持正常浮点语义，不加入fast-math；不对外开放任意编译命令。
+      options["jit_options"] = casadi::Dict{{"compiler", "gcc"},
+                                            {"linker", "gcc"},
+                                            {"flags", std::vector<std::string>{"-O1"}},
+                                            {"cleanup", true}};
+#else
+      throw std::invalid_argument("本批JIT入口仅支持Linux/WSL，原求值模式仍可用");
+#endif
+    }
+    return Result<casadi::Dict>::success(std::move(options));
+  }
+  catch (const std::exception &e)
+  {
+    return Result<casadi::Dict>::failure(ErrorCode::INVALID_ARGUMENT, e.what());
+  }
+}
+
+Result<IpoptBackend> IpoptBackend::create(const NlpProblem &problem, const NmpcConfig &c)
+{
+  const auto options = makeBackendOptions(c);
+  if (!options.ok())
+    return Result<IpoptBackend>::failure(options.status().code, options.status().message);
+  try
+  {
     IpoptBackend backend;
-    backend.solver_ = casadi::nlpsol("hippo_solver", "ipopt", problem.expressions, options);
+    backend.solver_ = casadi::nlpsol("hippo_solver", "ipopt", problem.expressions, options.value());
     backend.lower_ = casadi::DM(problem.lower);
     backend.upper_ = casadi::DM(problem.upper);
     return Result<IpoptBackend>::success(std::move(backend));

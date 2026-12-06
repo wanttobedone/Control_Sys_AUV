@@ -1,8 +1,10 @@
 /** 第2批正式回归用例。解析最优解、Eigen 积分和中心差分提供独立对照。 */
 #include "rov_control_core/nmpc/nonlinear_mpc.h"
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <iomanip>
 #include <iostream>
+#include <set>
 
 namespace rov_control_core
 {
@@ -297,5 +299,125 @@ TEST(HippoNmpc, ExpandedGraphPreservesValuesAndDerivatives)
     ASSERT_TRUE(mpc.reset(cycle.task, {}, "两种求值模式均为零输入启动").ok());
     EXPECT_TRUE(mpc.compute(cycle).status.ok());
   }
+}
+TEST(HippoNmpc, JitRejectsMissingOrDifferentWorkingDirectory)
+{
+  NmpcConfig c;
+  c.jit_functions = true;
+  EXPECT_FALSE(makeBackendOptions(c).ok());
+  c.jit_working_directory = "/tmp";
+  EXPECT_FALSE(makeBackendOptions(c).ok());
+  c.jit_working_directory = "/tmp/rov-nmpc-not-existing/directory";
+  EXPECT_FALSE(makeBackendOptions(c).ok());
+  // 原模式无需编译器或JIT目录；兼容已有入口。
+  c.jit_functions = false;
+  EXPECT_TRUE(makeBackendOptions(c).ok());
+}
+
+TEST(HippoNmpc, JitPreservesDerivativesSolutionAndCleansFiles)
+{
+#ifndef __linux__
+  GTEST_SKIP() << "编译求值首版使用Linux系统编译器";
+#else
+  namespace fs = std::filesystem;
+  auto files = []
+  {
+    std::set<std::string> names;
+    for (const auto &entry : fs::directory_iterator(fs::current_path()))
+      names.insert(entry.path().filename().string());
+    return names;
+  };
+  const auto before_files = files();
+  {
+    NmpcConfig c;
+    c.horizon = 2;
+    c.jit_functions = true;
+    c.jit_working_directory = fs::current_path().string();
+    const auto settings = makeBackendOptions(c);
+    ASSERT_TRUE(settings.ok()) << settings.status().message;
+    casadi::Dict function_options;
+    for (const std::string key :
+         {"jit", "compiler", "jit_cleanup", "jit_temp_suffix", "jit_options"})
+      function_options[key] = settings.value().at(key);
+    const auto model = HippoDynamics::create(testParams()).value();
+    const HippoAllocator allocator;
+    const auto problem =
+        buildProblem(c, buildStepFunction(model, c.integration), allocator.matrix().inverse(),
+                     HippoAllocator::forceFromThrottle(c.max_command));
+    const auto &x = problem.expressions.at("x");
+    const auto &online = problem.expressions.at("p");
+    const auto &f = problem.expressions.at("f");
+    const auto &g = problem.expressions.at("g");
+    const auto multiplier = casadi::MX::sym("constraint_multiplier", g.numel());
+    // 比较同一拉格朗日函数的二阶导数，非零乘子让动力学约束也贡献Hessian。
+    const auto lagrangian = f + dot(multiplier, g);
+    const casadi::MXVector inputs{x, online, multiplier};
+    const casadi::MXVector outputs{f, g, gradient(f, x), jacobian(g, x), hessian(lagrangian, x)};
+    const casadi::Function interpreted("interpreted_evaluation", inputs, outputs);
+    const casadi::Function compiled("compiled_evaluation", inputs, outputs, function_options);
+    auto cycle = startCycle(c);
+    const auto parameters = packParameters(cycle, {}, c, {}).value();
+    std::vector<double> plan(17 * c.horizon + 13, 0);
+    for (int i = 0; i <= c.horizon; ++i)
+    {
+      std::copy_n(cycle.state.data(), 13, plan.begin() + 17 * i);
+      plan[17 * i + 7] = 0.02;
+      plan[17 * i + 8] = -0.01;
+      plan[17 * i + 12] = 0.015;
+      if (i < c.horizon)
+        plan[17 * i + 13] = 0.3;
+    }
+    const casadi::DMVector values{plan, parameters, std::vector<double>(g.numel(), 0.01)};
+    const auto a = interpreted(values), b = compiled(values);
+    for (std::size_t block = 0; block < a.size(); ++block)
+    {
+      const auto left = a[block].get_elements(), right = b[block].get_elements();
+      ASSERT_EQ(left.size(), right.size());
+      for (std::size_t i = 0; i < left.size(); ++i)
+        EXPECT_NEAR(left[i], right[i], 1e-10 + 1e-9 * std::abs(left[i]));
+    }
+    // 两个真实后端从相同零输入和相同初猜求解，再走各自的Eigen物理复核。
+    auto jit = NonlinearMpc::create(model, c).value();
+    c.jit_functions = false;
+    auto original = NonlinearMpc::create(model, c).value();
+    ASSERT_TRUE(jit.reset(cycle.task, {}, "JIT零输入").ok());
+    ASSERT_TRUE(original.reset(cycle.task, {}, "原模式零输入").ok());
+    const auto jit_result = jit.compute(cycle), original_result = original.compute(cycle);
+    ASSERT_TRUE(jit_result.status.ok()) << jit_result.status.message;
+    ASSERT_TRUE(original_result.status.ok()) << original_result.status.message;
+    EXPECT_NEAR(jit_result.solver.objective, original_result.solver.objective, 1e-7);
+    EXPECT_LT((wrenchVector(*jit_result.request) - wrenchVector(*original_result.request)).norm(),
+              1e-7);
+  }
+  // 所有Function/后端已析构，源码、对象和动态库应一并清理。
+  EXPECT_EQ(files(), before_files);
+#endif
+}
+
+TEST(HippoNmpc, FailedJitConstructionCleansTemporaryFiles)
+{
+#ifndef __linux__
+  GTEST_SKIP() << "编译求值首版使用Linux系统编译器";
+#else
+  namespace fs = std::filesystem;
+  auto files = []
+  {
+    std::set<std::string> names;
+    for (const auto &entry : fs::directory_iterator(fs::current_path()))
+      names.insert(entry.path().filename().string());
+    return names;
+  };
+  const auto before = files();
+  NmpcConfig c;
+  c.jit_functions = true;
+  c.jit_working_directory = fs::current_path().string();
+  NlpProblem problem;
+  const auto x = casadi::MX::sym("x");
+  const auto free = casadi::MX::sym("unbound_parameter");
+  problem.expressions = {{"x", x}, {"f", sq(x) + free}};
+  const auto bad = IpoptBackend::create(problem, c);
+  EXPECT_FALSE(bad.ok()); // 缺少在线参数声明，构造失败不能静默回到原模式。
+  EXPECT_EQ(files(), before);
+#endif
 }
 } // namespace rov_control_core

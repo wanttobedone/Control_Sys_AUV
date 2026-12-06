@@ -66,6 +66,9 @@ NmpcRuntimeConfig loadNmpcConfig(rclcpp::Node &node)
   c.control.integration.substeps = static_cast<std::size_t>(substeps);
   c.control.max_command = scalar("max_thruster_command", 0.4);
   c.control.expand_functions = node.declare_parameter<bool>("expand_functions", false);
+  c.control.jit_functions = node.declare_parameter<bool>("jit_functions", false);
+  c.control.jit_working_directory =
+      node.declare_parameter<std::string>("jit_working_directory", "");
   c.control.tracking_scale = vector("tracking_scale", c.control.tracking_scale);
   c.control.tracking_weight = vector("tracking_weight", c.control.tracking_weight);
   c.control.input_scale = vector("input_scale", c.control.input_scale);

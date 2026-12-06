@@ -70,6 +70,12 @@ if(ROV_CORE_BUILD_NMPC)
     add_executable(test_hippo_nmpc test/test_hippo_nmpc.cpp)
     target_link_libraries(test_hippo_nmpc PRIVATE rov_control_nmpc GTest::gtest_main)
     add_test(NAME hippo_nmpc COMMAND test_hippo_nmpc)
+    # JIT源码/对象只写测试专用cwd。按README从/tmp/rov-nmpc-*构建，结束删除整次目录。
+    set(ROV_NMPC_TEST_WORKDIR "${CMAKE_CURRENT_BINARY_DIR}/nmpc_runtime" CACHE PATH
+      "Dedicated JIT test directory under /tmp/rov-nmpc-*")
+    file(MAKE_DIRECTORY "${ROV_NMPC_TEST_WORKDIR}")
+    set_tests_properties(hippo_nmpc PROPERTIES WORKING_DIRECTORY "${ROV_NMPC_TEST_WORKDIR}"
+      TIMEOUT 180 ENVIRONMENT "OPENBLAS_NUM_THREADS=1;OMP_NUM_THREADS=1")
     add_executable(test_nmpc_execution test/test_nmpc_execution.cpp)
     target_link_libraries(test_nmpc_execution PRIVATE rov_control_nmpc GTest::gtest_main)
     add_test(NAME nmpc_execution COMMAND test_nmpc_execution)

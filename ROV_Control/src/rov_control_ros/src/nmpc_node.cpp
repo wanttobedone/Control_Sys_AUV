@@ -77,9 +77,10 @@ NmpcNode::NmpcNode(const rclcpp::NodeOptions &options, std::optional<SolverOpera
         return result;
       });
   timer_ = create_wall_timer(std::chrono::milliseconds(5), std::bind(&NmpcNode::onTimer, this));
-  RCLCPP_INFO(get_logger(), "NMPC已初始化 shadow=%d N=%d dt=%.3fs 计算预算=%.1fms，等待home和goal",
-              config_.shadow, config_.control.horizon, config_.control.integration.sample_period_s,
-              config_.execution.compute_budget_ms);
+  RCLCPP_INFO(get_logger(),
+              "NMPC已初始化 shadow=%d JIT=%d N=%d dt=%.3fs 计算预算=%.1fms，等待home和goal",
+              config_.shadow, config_.control.jit_functions, config_.control.horizon,
+              config_.control.integration.sample_period_s, config_.execution.compute_budget_ms);
 }
 
 void NmpcNode::onOdometry(nav_msgs::msg::Odometry::ConstSharedPtr message)

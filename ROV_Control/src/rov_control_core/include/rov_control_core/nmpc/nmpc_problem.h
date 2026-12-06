@@ -31,6 +31,10 @@ struct NmpcConfig
   double cpu_budget_s = 3;
   // 只改变CasADi求值表示，不改变目标/约束/导数算法。原模式保留作性能对照。
   bool expand_functions = false;
+  // 初始化时编译CasADi求值函数；每周期继续调用同一个IPOPT对象。
+  // JIT工作目录须由入口创建在/tmp/rov-nmpc-*下，且作为本进程cwd；核心不改变cwd。
+  bool jit_functions = false;
+  std::string jit_working_directory;
 };
 
 struct CycleInput

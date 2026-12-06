@@ -1,5 +1,7 @@
 # 第2批：纯数值斜向到点。物理参数沿用第1批；世界重力单独覆盖，浮力仍用原值。
 model_file: hippo_prediction_demo.yaml
+jit_functions: false
+jit_working_directory: "" # 启用JIT时设为本进程cwd，即/tmp/rov-nmpc-*专用目录。
 gravity_mps2: 9.80
 plant_surge_damping_factor: 1.0
 max_thruster_command: 0.4

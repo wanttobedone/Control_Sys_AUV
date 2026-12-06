@@ -4,6 +4,9 @@
 
 namespace rov_control_core
 {
+// 启动固定配置 → CasADi/IPOPT选项。JIT检查工作目录和插件，失败不降级为原模式。
+Result<casadi::Dict> makeBackendOptions(const NmpcConfig &config);
+
 // CasADi版本可能不导出全部统计；缺失保留nullopt，不把它写成耗时为零。
 struct EvaluationTiming
 {
