@@ -2,11 +2,12 @@
 
 自研 ROV 规划与控制学习工程。算法、节点、测试使用 C++；自有启动文件统一为 XML 内容、`.launch` 后缀。
 
-## 1. 系统目标与当前进度（2026-12-03）
+## 1. 系统目标与当前进度（2026-12-06）
 
 | 部分 | 当前状态 |
 |---|---|
 | A：边界、直线路径、进度投影、五次时间轨迹、未来参考 | 已实现，21 个 C++ 单元测试通过 |
+| 固定水平 S 弯与 NMPC | 已在可见 Hippo Gazebo 用一次目标走完 0.40 m S 弯。默认直线，可选样条；两种起始深度、停止条件、实测误差与操作见[§17.8](#fixed-s-case) |
 | B：状态适配、轨迹预览、XML 启动 | 已实现；新增 14 个单元测试通过，已接 Hippo 实际运行 |
 | C1：有限输入的执行通路、死区和方向核验 | 已实现，完成 Hippo 有限脉冲和停止/暂停核验，结果见 §9.6 |
 | 水平到点：规划、轨迹跟踪、姿态与物理分配 | 已实现并完成原 Hippo Gazebo 闭环；新入口与实测结果见 §10 |
@@ -2553,3 +2554,64 @@ esac
 本轮控制节点已归零退出，实验结论写入本节并保留一张可视化图。专属`/tmp/rov-nmpc-visible.MiW8N97a`的build/install/JIT/日志已删除（运行结束前约75MiB，正常析构移除JIT后余约60MiB整体清理），15份Windows辅助脚本已删除，项目根目录没有新增build/install。Gazebo窗口暂停保留，其约144KiB运行目录由临时清理器在该GUI退出后收走；正式C++测试源码和原有日志未删除。
 
 **接实机还要接哪三处。** 核心NMPC继续复用；第一处是把Gazebo真值换成现有机体融合的有效位置/姿态/速度和源时间，当前融合READY问题仍按§13.18处理。第二处是用本机实际安装、推力曲线及通道关系替换Hippo模型/分配参数，才有可信的请求力→单桨→PX4输出。第三处是在计划部署的lab/Pi实测初始化、每周期时效和传输延迟；当前`NmpcNode`要求仿真时间，真机时钟与状态接口需下一批函数级设计。下一项围绕这三处做部署接续，优先取得目标机时序证据；第10轮仍保留同任务PD比较和用户独立诊断，不再扫描编译标志。
+
+<a id="fixed-s-case"></a>
+
+### 17.8 固定 S 弯与四桨 NMPC（2026-12-06）
+
+**用途。** 在原 Jazzy/Hippo 入口发一次 home 水平目标，跟踪具有正、负曲率的定时参考。A 批用于量出四桨的弯道跟踪误差。缺省 `reference_mode:=line` 复现原直线。固定 S 弯不读地图。控制基线已推送至 `d0a397f`；以下为该提交之后的开发。代码、函数与 16 点数值例见[总体设计 §7.8](docs/PATH_TRACKING_DESIGN.md#ego-rov-design)。
+
+**运行（Ubuntu 24.04 / ROS 2 Jazzy）。** 按 §17.7 的第一终端建立独立 `trial`、构建三个包并生成 `session.bash`，后续各终端先 source 同一个会话。要跑测试，构建时用 `-DBUILD_TESTING=ON`，然后执行 `ctest --test-dir "$trial/build/rov_control_core" --output-on-failure` 和 `ctest --test-dir "$trial/build/rov_control_ros" --output-on-failure`。控制终端执行：
+
+```bash
+ros2 launch rov_bringup hippo_nmpc.launch start_simulation:=false start_rviz:=true \
+  reference_mode:=fixed_s shadow_mode:=false jit_functions:=true runtime_dir:="$ROV_NMPC_RUN/runtime"
+```
+
+等待控制器 JIT 初始化完成。复现 **−0.70 m 出生**的实验时，下一终端先打开世界；另一个终端从外部包的已安装启动文件派生本次专用的出生配置。该文件只改模拟初始 Z。实测的起点 XY 为 (1.3, 1.0) m，航向约 +90°。下列命令沿用默认艇名 `uuv00`；测量时使用独立仿真命名空间 `s_curve_a`。
+
+```bash
+# 世界终端
+ros2 launch ustrov_sim start_gazebo.launch.py start_gui:=true
+
+# 出生终端，已加载同一会话
+spawn_src="$(ros2 pkg prefix --share ustrov_sim)/launch/spawn_vehicle.launch.py"
+python3 - "$spawn_src" "$ROV_NMPC_RUN/spawn_vehicle_case.launch.py" <<'PY'
+from pathlib import Path
+import sys
+text = Path(sys.argv[1]).read_text()
+assert text.count("'-0.5'") == 1, "上游出生配置已变，请核对 --z"
+Path(sys.argv[2]).write_text(text.replace("'-0.5'", "'-0.70'"))
+PY
+ros2 launch "$ROV_NMPC_RUN/spawn_vehicle_case.launch.py" vehicle_name:=uuv00 \
+  use_sim_time:=true fake_state_estimation:=true fake_vision:=false
+```
+
+在操作终端确认诊断已 READY、反馈速度稳定在 0.03 m/s 内，立即沿初始艇首发一次目标。RViz 会显示计划、预测和实际艇迹。若仅使用 §17.7 的默认仿真，出生 Z 为 −0.50 m；本次该初态在两秒末端观察结束前触发了停试高度。水平控制没有独立垂向推力。
+
+```bash
+ros2 topic echo /uuv00/nmpc/diagnostics --once
+ros2 topic echo /uuv00/odometry --once --field twist.twist.linear
+ros2 topic pub --once /uuv00/goal geometry_msgs/msg/PointStamped \
+  '{header: {frame_id: uuv00/home}, point: {x: 0.40, y: 0.0, z: 0.0}}'
+ros2 topic echo /uuv00/nmpc/diagnostics --once
+# 完成观察后停止，也可随时主动停止。之后关闭各 launch，按 §17.7 清理。
+ros2 service call /uuv00/nmpc/stop std_srvs/srv/Trigger '{}'
+```
+
+**实测。** 前方 0.40 m、偏移比 0.14、节点间隔约 3.387 s、总时长 23.706539 s。规划曲线相对起终点连线的横向极值约 ±30.54 mm。ROS 记录取 Gazebo Odometry、reference_pose、planned_path、predicted_path、实际收到的 thruster_command 和诊断。按参考戳对相邻反馈位置线性插值、航向按最短角插值，再计算水平距离和航向误差。求解预测只用于检查窗口长度。第一次在生成艇后过早发目标，起速校验拒绝，执行步数 0；后两次等待实际速度稳定再发目标。
+
+| 出生 Z | 完成情况 | 同刻水平误差 RMS / 最大值 | 最大航向误差 | 收到非零命令 / 峰值绝对油门 |
+|---|---|---:|---:|---:|
+| −0.50 m | 完成运动，到发目标后 25.14 s 上浮至 −0.14978 m，触发原 −0.15 m 高度门槛；终点两秒观察未完整 | 0.462 / 1.171 mm（244 点） | 0.0287° | 251 / 0.14016 |
+| −0.70 m | 完成运动与预定终点观察，最后一帧 Z 为 −0.34179 m；诊断累计拒绝 0，主动停止服务成功并收到零命令 | 0.457 / 1.172 mm（250 点） | 0.0347° | 257 / 0.14015 |
+
+深起始工况实际艇身中心横向达到 −30.37 / +30.60 mm。下图上栏将起终点连线转至横轴，中栏为按时间对齐的世界 XY 距离误差，下栏展示实际世界 Z 与停试高度。适用范围是本次低速空旷水平仿真。B 批需用单柱几何另测最近艇身净空。
+
+![固定 S 弯的实际水平轨迹、同刻误差和两种初深的上浮过程](docs/fixed_s_gazebo.png)
+
+**追一拍真实数据。** 深起始运行在仿真时间 13.184 s 发布的参考 XY 为 (1.318745, 1.234279) m。诊断所引用的 13.180 s 反馈 XY 约 (1.31770, 1.23451) m；下一候选的预计生效时刻为 13.260 s，该时刻预测初态 XY 约 (1.31902, 1.23719) m。这份候选请求前向力 0.177747 N 和偏航力矩 0.0038988 N·m，对应四桨分配力约 (0.03333, 0.06212, 0.05518, 0.02712) N。此条诊断中的上一笔已施加估计为前向 0.183813 N，候选要通过发布检查后才写入历史；四桨力取自分配模型。
+
+**源码对照与测试。** 在 Jazzy 所在 Ubuntu 单独编译 EGO-Swarm 官方 ROS 2 提交 `23a8d5a` 中的 `UniformBspline`，以相同十个控制点覆盖 7 段、701 个时刻。相对上游 De Boor 及一、二阶导数样条，三项最大范数差约为 1.35×10⁻¹⁵ m、9.74×10⁻¹⁷ m/s、7.72×10⁻¹⁷ m/s²。数学库 64 个、ROS 层 47 个 GoogleTest 用例通过，共 12 个 CTest 入口。新增覆盖差分、符号翻转、终点保持、活动盒、起步拒绝、整窗进入工作线程和显示。已运行的上游对照限于样条数学文件；二维搜索及避障优化待 B 批。
+
+实验结束后控制节点和 RViz 已退出。外部 Gazebo 进程在 SIGINT 超时后由 launch 发出 SIGTERM 并退出；停止服务和零命令已在关闭窗口前确认。本次专用约 94 MB 的构建、JIT 和运行目录及辅助夹具已清理，图和正式回归代码随工程保留。

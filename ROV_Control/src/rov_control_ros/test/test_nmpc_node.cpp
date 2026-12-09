@@ -15,6 +15,7 @@ namespace
 struct FakeSolver
 {
   std::atomic<int> calls{0}, commits{0};
+  std::atomic<std::size_t> reference_count{0};
   std::atomic<bool> entered{false}, invalid{false}, failed{false};
   int delay_ms = 1;
   ControlInput previous;
@@ -23,6 +24,7 @@ struct FakeSolver
     return {[this](const CycleInput &cycle)
             {
               entered = true;
+              reference_count = cycle.reference.size();
               ++calls;
               std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
               CycleResult r;
@@ -85,7 +87,7 @@ protected:
       rclcpp::init(argc, nullptr);
     }
   }
-  void start(bool shadow, int delay_ms = 1)
+  void start(bool shadow, int delay_ms = 1, const std::string &referenceMode = "line")
   {
     static int number = 0;
     name_ = "nmpc_test_" + std::to_string(++number);
@@ -95,7 +97,8 @@ protected:
     options.parameter_overrides({{"use_sim_time", true},
                                  {"model_file", NMPC_MODEL_FILE},
                                  {"shadow_mode", shadow},
-                                 {"horizon", 2},
+                                 {"reference_mode", referenceMode},
+                                 {"horizon", referenceMode == "fixed_s" ? 15 : 2},
                                  {"body_frame", name_ + "/base_link"},
                                  {"home_frame", name_ + "/home"}});
     node_ = std::make_shared<NmpcNode>(options, fake_.operations());
@@ -171,12 +174,12 @@ protected:
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
-  void goal()
+  void goal(double lateral = 0.15)
   {
     geometry_msgs::msg::PointStamped g;
     g.header.frame_id = name_ + "/home";
     g.point.x = 0.4;
-    g.point.y = 0.15;
+    g.point.y = lateral;
     goal_->publish(g);
   }
   void TearDown() override
@@ -218,6 +221,33 @@ TEST_F(NmpcInterface, PublishesAndCommitsOnlyAcceptedSteps)
   EXPECT_GT(fake_.commits, 0);
   EXPECT_LE(fake_.commits, nonzero_);
   EXPECT_EQ(values_["state"], "RUNNING") << reason_;
+}
+
+TEST_F(NmpcInterface, FixedSplineReachesWorkerAndDisplay)
+{
+  start(true, 1, "fixed_s");
+  double left = 0.0, right = 0.0;
+  auto planned = bridge_->create_subscription<nav_msgs::msg::Path>(
+      "nmpc/planned_path", 1, [&](nav_msgs::msg::Path::ConstSharedPtr path)
+      {
+        for (const auto &point : path->poses)
+        {
+          const double y = point.pose.position.y - 2.0;
+          left = std::max(left, y);
+          right = std::min(right, y);
+        }
+      });
+  goal();  // 航向夹角超出 0.20 rad，活动任务尚未建立。
+  advance(0.15);
+  EXPECT_EQ(fake_.calls, 0);
+  goal(0.0);  // 沿实际艇首，允许生成一段静止起步的 S 弯。
+  advance(0.4);
+  EXPECT_GT(fake_.calls, 0) << reason_;
+  EXPECT_EQ(fake_.reference_count, 16u);
+  EXPECT_EQ(values_["reference_mode"], "fixed_s");
+  EXPECT_GT(left, 0.01);
+  EXPECT_LT(right, -0.01);
+  EXPECT_EQ(messages_, 0);
 }
 TEST_F(NmpcInterface, LateResultExecutesZeroTimes)
 {

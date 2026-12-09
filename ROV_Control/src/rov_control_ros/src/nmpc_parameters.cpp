@@ -16,6 +16,13 @@ Status validateRuntimeConfig(const NmpcRuntimeConfig &c)
       validateExecutionLimits(c.execution, c.control.integration.sample_period_s);
   if (!execution.ok())
     return execution;
+  if (c.reference_mode != "line" && c.reference_mode != "fixed_s")
+    return {ErrorCode::INVALID_ARGUMENT, "reference_mode 支持 line 或 fixed_s"};
+  if (!std::isfinite(c.s_curve_offset_ratio) || c.s_curve_offset_ratio <= 0.0 ||
+      !std::isfinite(c.s_curve_start_speed_mps) || c.s_curve_start_speed_mps < 0.0 ||
+      !std::isfinite(c.s_curve_start_heading_rad) || c.s_curve_start_heading_rad < 0.0 ||
+      c.s_curve_start_heading_rad >= std::acos(0.0))
+    return {ErrorCode::INVALID_LIMITS, "检查 S 弯横向偏移比、起步速度和允许航向误差 [0,π/2)"};
   if (c.world_frame.empty() || c.body_frame.empty() || c.home_frame.empty() ||
       c.world_frame == c.body_frame || c.home_frame == c.world_frame ||
       c.home_frame == c.body_frame)
@@ -58,6 +65,10 @@ NmpcRuntimeConfig loadNmpcConfig(rclcpp::Node &node)
   c.body_frame = node.declare_parameter<std::string>("body_frame", "uuv00/base_link");
   c.home_frame = node.declare_parameter<std::string>("home_frame", "uuv00/home");
   c.shadow = node.declare_parameter<bool>("shadow_mode", true);
+  c.reference_mode = node.declare_parameter<std::string>("reference_mode", "line");
+  c.s_curve_offset_ratio = scalar("s_curve_offset_ratio", 0.14);
+  c.s_curve_start_speed_mps = scalar("s_curve_start_speed_mps", 0.03);
+  c.s_curve_start_heading_rad = scalar("s_curve_start_heading_rad", 0.20);
   c.control.horizon = node.declare_parameter<int>("horizon", 30);
   c.control.integration.sample_period_s = scalar("sample_period_s", 0.05);
   const int substeps = node.declare_parameter<int>("substeps", 4);

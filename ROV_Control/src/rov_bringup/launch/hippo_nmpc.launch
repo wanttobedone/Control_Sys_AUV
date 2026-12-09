@@ -7,6 +7,7 @@
   <arg name="start_gui" default="true"/>
   <arg name="start_rviz" default="true"/>
   <arg name="shadow_mode" default="true"/>
+  <arg name="reference_mode" default="line"/>
   <arg name="jit_functions" default="false"/>
   <arg name="runtime_dir" default="/tmp"/>
   <arg name="config_file" default="$(find-pkg-share rov_bringup)/config/hippo_nmpc.yaml"/>
@@ -25,6 +26,7 @@
     <arg name="vehicle_name" value="$(var vehicle_name)"/>
     <arg name="start_rviz" value="$(var start_rviz)"/>
     <arg name="shadow_mode" value="$(var shadow_mode)"/>
+    <arg name="reference_mode" value="$(var reference_mode)"/>
     <arg name="jit_functions" value="$(var jit_functions)"/>
     <arg name="runtime_dir" value="$(var runtime_dir)"/>
     <arg name="config_file" value="$(var config_file)"/>

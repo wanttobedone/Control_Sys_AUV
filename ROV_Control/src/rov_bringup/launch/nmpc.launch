@@ -4,6 +4,7 @@
   <arg name="vehicle_name" default="uuv00"/>
   <arg name="start_rviz" default="true"/>
   <arg name="shadow_mode" default="true"/>
+  <arg name="reference_mode" default="line"/>
   <arg name="jit_functions" default="false"/>
   <arg name="runtime_dir" default="/tmp"/>
   <arg name="config_file" default="$(find-pkg-share rov_bringup)/config/hippo_nmpc.yaml"/>
@@ -11,6 +12,7 @@
     <param from="$(var config_file)"/>
     <param name="use_sim_time" value="true"/>
     <param name="shadow_mode" value="$(var shadow_mode)"/>
+    <param name="reference_mode" value="$(var reference_mode)"/>
     <param name="jit_functions" value="$(var jit_functions)"/>
     <param name="jit_working_directory" value="$(var runtime_dir)"/>
     <param name="model_file" value="$(find-pkg-share rov_control_core)/config/hippo_prediction_demo.yaml"/>

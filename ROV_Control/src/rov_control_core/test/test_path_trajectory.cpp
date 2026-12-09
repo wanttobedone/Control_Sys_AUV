@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "rov_control_core/planning/line_path.h"
+#include "rov_control_core/planning/spline_reference.h"
 #include "rov_control_core/planning/quintic_trajectory.h"
 #include "rov_control_core/planning/workspace_bounds.h"
 
@@ -50,6 +51,72 @@ MotionLimits exampleLimits()
   limits.a_max_mps2 = 0.1;
   limits.min_duration_s = 0.1;
   return limits;
+}
+
+TEST(FixedSpline, SymmetryClockAndPhysicalDerivatives)
+{
+  // 朝 +X 的 S 弯关于弦中点中心对称。用独立的中心差分核对速度、加速度和切线转速。
+  auto request = exampleRequest();
+  request.p_goal_W.x() = 0.40;
+  const auto line = LinePathPlanner::plan(request);
+  ASSERT_TRUE(line.ok());
+  const auto curve = SplineReference::create(line.value(), request.bounds, exampleLimits(), 0.14, 2.0);
+  ASSERT_TRUE(curve.ok());
+  const auto &ref = curve.value();
+  const double T = ref.duration();
+  EXPECT_GT(ref.sample(T * 0.30).value().p_W.y(), 0);
+  EXPECT_LT(ref.sample(T * 0.70).value().p_W.y(), 0);
+  EXPECT_TRUE(ref.sample(T / 2).value().p_W.isApprox(Eigen::Vector3d(0.2, 0, -0.4), 1e-12));
+  for (double t : {0.24*T, 2*T/7, 0.5*T, 0.72*T})
+  {
+    constexpr double h = 1e-5;
+    const auto r = ref.sample(t).value();
+    const auto before = ref.sample(t - h).value();
+    const auto after = ref.sample(t + h).value();
+    EXPECT_LT(((after.p_W - before.p_W)/(2*h) - r.v_W).norm(), 1e-8);
+    EXPECT_LT(((after.v_W - before.v_W)/(2*h) - r.a_W).norm(), 1e-6);
+    const Eigen::Vector3d f = r.q_WB_des * Eigen::Vector3d::UnitX();
+    EXPECT_TRUE(f.isApprox(r.v_W.normalized(), 1e-10));
+    const double angle = std::atan2(after.v_W.y(), after.v_W.x())
+                       - std::atan2(before.v_W.y(), before.v_W.x());
+    EXPECT_NEAR(angle/(2*h), r.omega_B_des.z(), 2e-6);
+  }
+  std::vector<ReferenceSample> window(16);
+  ASSERT_TRUE(ref.sampleHorizon(T - 0.3, 0.1, 16, window).ok());
+  EXPECT_DOUBLE_EQ(window.back().t_from_start_s, (T - 0.3) + 1.5);
+  EXPECT_TRUE(window.back().p_W.isApprox(request.p_goal_W));
+  EXPECT_TRUE(window.back().v_W.isZero() && window.back().a_W.isZero());
+  EXPECT_TRUE(window.back().omega_B_des.isZero());
+  EXPECT_GT(window.back().s_m, line.value().length());
+  EXPECT_TRUE(ref.sample(-0.2).value().p_W.isApprox(request.p_start_W));
+  EXPECT_FALSE(ref.sample(NAN_VALUE).ok());
+}
+
+TEST(FixedSpline, WrappedTangentLimitsAndWorkspace)
+{
+  auto request = exampleRequest();
+  request.p_goal_W.x() = -0.4;
+  const auto line = LinePathPlanner::plan(request);
+  ASSERT_TRUE(line.ok());
+  auto limits = exampleLimits();
+  limits.j_max_mps3 = 0.02;
+  const auto curve = SplineReference::create(line.value(), request.bounds, limits, 0.14, 0.5);
+  ASSERT_TRUE(curve.ok());
+  // 朝 -X 航行时航向跨 ±π；四元数和它的负值对应同一姿态。
+  auto prev = curve.value().sample(0).value();
+  for (int i = 1; i <= 500; ++i)
+  {
+    const auto r = curve.value().sample(curve.value().duration() * i/500).value();
+    EXPECT_LE(r.v_W.norm(), limits.v_max_mps);
+    EXPECT_LE(r.a_W.norm(), limits.a_max_mps2);
+    EXPECT_LE(std::abs(r.omega_B_des.z()), 0.5);
+    EXPECT_LT(prev.q_WB_des.angularDistance(r.q_WB_des), 0.1);
+    EXPECT_GE(r.s_m + 1e-12, prev.s_m);
+    prev = r;
+  }
+  request.bounds.max_W.y() = 0.01;  // 端点在盒内，但其中一个侧向控制点越界。
+  EXPECT_FALSE(SplineReference::create(line.value(), request.bounds, limits, 0.14, 0.5).ok());
+  EXPECT_FALSE(SplineReference::create(line.value(), request.bounds, limits, NAN_VALUE, 0.5).ok());
 }
 
 // 执行约束仅供首轮前向实验：起速 ≤0.01 m/s、倾斜 ≤5°、朝向误差 ≤1°。

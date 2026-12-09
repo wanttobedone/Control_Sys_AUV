@@ -16,6 +16,8 @@ add_library(${PROJECT_NAME}
   src/planning/workspace_bounds.cpp
   src/planning/line_path.cpp
   src/planning/quintic_trajectory.cpp
+  src/planning/spline_reference.cpp
+  src/planning/timed_reference.cpp
   src/tracking/planar_tracker.cpp
   src/tracking/hippo_allocator.cpp
   src/prediction/hippo_dynamics.cpp

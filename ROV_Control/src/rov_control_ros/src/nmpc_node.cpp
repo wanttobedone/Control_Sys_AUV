@@ -193,22 +193,41 @@ void NmpcNode::onGoal(geometry_msgs::msg::PointStamped::ConstSharedPtr message)
   request.p_start_W = state_->p_W;
   request.p_goal_W = goal;
   request.bounds = config_.bounds;
+  if (config_.reference_mode == "fixed_s")
+  {
+    // A 批样条从静止并沿弦起步；复用前进任务的实际艇速/姿态检查。
+    request.forward_start = ForwardStartConstraint{state_->q_WB, state_->v_W,
+        config_.s_curve_start_speed_mps, config_.max_tilt_rad, config_.s_curve_start_heading_rad};
+  }
   const auto line = LinePathPlanner::plan(request);
   if (!line.ok())
   {
     reason_ = line.status().message;
     return;
   }
-  const Eigen::Vector3d delta = goal - state_->p_W;
-  const Eigen::Quaterniond target(
-      Eigen::AngleAxisd(std::atan2(delta.y(), delta.x()), Eigen::Vector3d::UnitZ()));
-  const auto trajectory = QuinticTrajectory::create(line.value(), config_.motion, target);
-  if (!trajectory.ok())
+  if (config_.reference_mode == "fixed_s")
   {
-    reason_ = trajectory.status().message;
-    return;
+    const auto curve = SplineReference::create(line.value(), config_.bounds, config_.motion,
+                                              config_.s_curve_offset_ratio, config_.max_angular_speed_radps);
+    if (!curve.ok())
+    {
+      reason_ = curve.status().message;
+      return;
+    }
+    trajectory_ = std::make_unique<SplineReference>(curve.value());
   }
-  trajectory_ = trajectory.value();
+  else
+  {
+    const auto &d = line.value().direction();
+    const Eigen::Quaterniond heading(Eigen::AngleAxisd(std::atan2(d.y(), d.x()), Eigen::Vector3d::UnitZ()));
+    const auto straight = QuinticTrajectory::create(line.value(), config_.motion, heading);
+    if (!straight.ok())
+    {
+      reason_ = straight.status().message;
+      return;
+    }
+    trajectory_ = std::make_unique<QuinticTrajectory>(straight.value());
+  }
   goal_W_ = goal;
   ++task_;
   cycle_ = 0;
@@ -653,6 +672,9 @@ void NmpcNode::publishDiagnostics()
                     : (active_ ? (config_.shadow ? "SHADOW" : (arming_ ? "ARMING" : "RUNNING"))
                                : (checkState(now(), Steady::now()).ok() ? "READY" : "WAITING")));
   add("state", phase);
+  add("reference_mode", config_.reference_mode);
+  if (trajectory_)
+    add("reference_duration_s", std::to_string(trajectory_->duration()));
   add("task", std::to_string(task_));
   add("cycle", std::to_string(cycle_));
   add("compute_ms", std::to_string(compute_ms_));

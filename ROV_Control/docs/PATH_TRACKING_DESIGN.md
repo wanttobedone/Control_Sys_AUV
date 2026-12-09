@@ -762,9 +762,9 @@ workerLoop：先处理复位/发布回执 → compute → 放结果信箱；不�
 
 <a id="ego-rov-design"></a>
 
-### 7.8 单艇水平 EGO 重规划与 Hippo NMPC（2026-12-05，待确认设计）
+### 7.8 单艇水平 EGO 重规划与 Hippo NMPC（2026-12-06，A 批开始执行）
 
-**任务。** 操作者照旧发一个 home 水平目标。艇已在运动时，测试场景在地图中揭示一根原先未报告的立柱。系统保留目标、修正剩余路线，在约定的控制边界接上新轨迹，实际艇身绕过立柱。首版使用人工二维占据图、Gazebo 真值和现有四桨模型，深度沿用监测。已知结果仍是 §7.7 的直线闭环，本节是新设计。
+**任务。** 操作者照旧发一个 home 水平目标。艇已在运动时，测试场景在地图中揭示一根原先未报告的立柱。系统保留目标、修正剩余路线，在约定的控制边界接上新轨迹，实际艇身绕过立柱。A 批固定 S 弯已接入现有四桨模型并完成水平跟踪实验，见 §7.8.6。B/C 计划使用人工二维占据图和 Gazebo 真值，深度沿用监测。
 
 #### 7.8.1 复用哪些 EGO 模块
 
@@ -772,7 +772,7 @@ workerLoop：先处理复位/发布回执 → compute → 放结果信箱；不�
 
 | 上游位置 | 原理 | 本项目的处理 |
 |---|---|---|
-| `plan_manage/planner_manager.cpp`、`ego_replan_fsm.cpp` | 取局部目标，生成初轨或从旧轨迹接续，检查前方碰撞和规划前视范围，必要时调用 `reboundReplan()`。 | 保留局部目标、碰撞触发、前视不足触发和延续旧轨迹的逻辑。当前单目标小场景只需一条通往终点的引导线。任务、时间和电机所有权归本地节点。 |
+| `plan_manage/planner_manager.cpp`、`ego_replan_fsm.cpp` | 原版由起终点或航点生成全局多项式参考，沿它取局部目标，必要时调用 `reboundReplan()`。 | 保留局部目标、碰撞触发、前视不足触发和接续逻辑。有先验地图时增加全图二维 A* 选择通道；局部样条处理可跟踪性及新报告的障碍。 |
 | `path_searching/dyn_a_star.cpp`、`bspline_opt/bspline_optimizer.cpp` | 初始曲线遇碰撞时，A* 为受影响区段找一条绕行引导线。优化器从引导线提取推开控制点的方向，用 L-BFGS 同时处理平滑、净空和运动限制，必要时调整时间再细化。 | 保留 rebound 优化及引导思路。A* 限制在 XY 平面，禁止对角穿墙角；优化变量只开放 XY，固定所有控制点的 Z。关闭多机代价、三维随机扰动或将扰动限制在平面。输出逐段复核。 |
 | `bspline_opt/uniform_bspline.cpp`、`traj_utils` 中使用的轨迹数据 | De Boor 算法按时刻求位置，导数样条给出速度、加速度。原版初始化按位置和边界导数作 QR 拟合。 | 复用控制点、节点向量与求导语义，规划端和采样端用同一节点约定和金标准测试。首末端及接续处显式固定边界自由度，再用求值结果检查，不能把拟合本身当成严格接续。 |
 | `plan_env/grid_map`、`traj_server.cpp`、飞控及多机节点 | 地图层提供膨胀占据查询；轨迹服务器把样条求值为瞬时 `PositionCommand`，包含无人机航向策略。 | 地图换成可接人工图的二维查询。保留轨迹服务器的采样原理，采样位置改到 NMPC 参考窗口。无人机位置控制器、姿态推力映射、相机建图、集群通信和上游急停轨迹不接入。 |
@@ -805,7 +805,7 @@ r_d=\frac{v_x a_y-v_y a_x}{v_x^2+v_y^2}.
 | `rov_planning_msgs/srv/PlanLocalTrajectory.srv`（异步调用） | 请求带会话/任务号、请求号、所接的基准轨迹版本、地图标识、frame、预定生效 ROS 时刻、起始边界和目标。响应原样回带标识，增加成功/原因、有效时域、位置样条、低速航向段及末端类型。位置单位 m、节点时间 s，位置/导数向量属 `map`。协议覆盖短制动或终点保持。地图走 `nav_msgs/OccupancyGrid`，建议话题 `/uuv00/planning/map`，完整快照可靠、transient local、深度 1。一次仿真实验以内用源端唯一递增的地图戳标识内容，重启或时钟回跳作废旧会话。 |
 | 原 `rov_control_ros/nmpc_node.h/.cpp`、`nmpc_worker.h/.cpp`，原 `rov_bringup` 配置、启动、RViz | `onGoal()` 建立一次任务；新增规划模式并异步请求。`onPlanReply()` 只登记候选。`makeJob(apply)` 复用 `predictAtApplyTime()` 和 16 点窗口，工作快照增加参考时间表版本。`acceptResult()/publishCommand()` 按任务、控制周期、适用参考版本及实际发布时间复核；`publishDisplay()` 读取同一时间表。复用现有 worker、CasADi/IPOPT、`HippoAllocator` 和发布回执。局部换轨延续已发布输入历史；停任务才作废整代。`nav_msgs/Path` 用于显示，人工地图发布和揭示障碍可先由实验夹具完成。 |
 
-当前 `NmpcNode::onGoal()` 将已验收的新任务由直线转成五次时间轨迹，活动任务拒绝改目标；它还是清输入历史、重新置零和启动后台的入口。运动中绕障与原目标共用同一任务号，区别于再次调用这个入口。现有 NMPC 打包代码读世界系 XY 位置、XY 速度、参考四元数、参考机体角速度。加速度用于边界接续、求航向角速度及可执行性诊断，现有跟踪代价不读取加速度。碰撞也不在当前 NLP 的硬约束内。[任务、作业和发布](../src/rov_control_ros/src/nmpc_node.cpp) · [实际打包和硬约束](../src/rov_control_core/src/nmpc/nmpc_problem.cpp) · [执行时间与起点检查](../src/rov_control_core/include/rov_control_core/nmpc/execution_timing.h)
+当前 `NmpcNode::onGoal()` 按配置把已验收的新任务生成为直线五次时间轨迹或固定 S 弯三次样条，活动任务拒绝改目标；它还是清输入历史、重新置零和启动后台的入口。运动中绕障与原目标共用同一任务号，区别于再次调用这个入口。现有 NMPC 打包代码读世界系 XY 位置、XY 速度、参考四元数、参考机体角速度。加速度用于边界接续、求航向角速度及可执行性诊断，现有跟踪代价不读取加速度。碰撞也不在当前 NLP 的硬约束内。[任务、作业和发布](../src/rov_control_ros/src/nmpc_node.cpp) · [实际打包和硬约束](../src/rov_control_core/src/nmpc/nmpc_problem.cpp) · [执行时间与起点检查](../src/rov_control_core/include/rov_control_core/nmpc/execution_timing.h)
 
 地图更新由规划进程和控制节点共同订阅。栅格解析、膨胀和线段占据查询放在可独立链接的 C++ 库，两端使用相同参数。规划进程检查候选参考曲线。控制节点收到新图时检查已排定的剩余轨迹并触发异步请求；收到求解结果时，按最新快照对短时预测艇身扫过的区域做保守检查，避免实际预测切进内弯。该检查计入原控制预算，记录使用的地图版本；发布前若地图版本改变，须重新确认下一步仍可执行。预计净空不足时，只有已复核且仍可执行的制动段可以接替；无法及时生成有效控制指令时走现有故障处置。预测误差所需的裕度通过 Gazebo 真实艇位与障碍几何逐步确定。
 
@@ -825,9 +825,101 @@ r_d=\frac{v_x a_y-v_y a_x}{v_x^2+v_y^2}.
 | B　地图和 EGO 规划预览 | 人工地图摆一根柱，保持同一起终点。RViz 显示膨胀区、A* 引导、优化后的样条、明确的无解/制动状态 | 空地图、可绕行、通道窄于艇身、完全封路。所有可签发段须通过连续曲线净空复核。用 A 中已验证的速度范围做固定障碍闭环。 |
 | C　运动中揭示障碍 | 操作者仍只发一次目标。可见 Gazebo 中在约定时刻报告场景里原有的障碍，观察切换点、实际艇身、停车或到达 | 同初态、同目标、同揭示时刻，对照先制动再规划与运动中接续。另注入迟到/乱序、规划失败、规划时 stop 和限桨。检查零过期命令、零碰撞、峰值接续跳变、绕障段误差与耗时，并报告 NMPC 超期次数。 |
 
-正式运行前记录活动盒、几何足迹、地图分辨率、跟踪裕度、接续容差及实测制动距离。原 YAML 的 0.10 m/s 与 0.10 m/s² 是直线参考上限，可用于仿真试探，弯道/制动限值由同一 Hippo 工况验证。直线末窗 2.970 mm 及限桨首次周期 145 超期仍按 README §17.7 的原口径，不用来设定绕障成功阈值。首个待确认的实现单元是 A；B、C 的接口和验收用于提前检查架构。
+B/C 正式运行前记录活动盒、几何足迹、地图分辨率、跟踪裕度、接续容差及实测制动距离。原 YAML 的 0.10 m/s 与 0.10 m/s² 是参考运动上限，弯道/制动范围由同一 Hippo 工况验证。直线末窗 2.970 mm 及限桨首次周期 145 超期按 README §17.7 的原口径。12-06 用户要求从 A 批开始执行；B、C 的接口和验收用于后续开发。
 
 C 的地图输入应写明：规划器先收到一张将柱位标为自由的人工图，到揭示时刻才收到将该处改为占据的新图，Gazebo 中的柱始终存在。这测的是延迟报告对换轨的影响。若另测未知区探索，初始地图须显式标为未知，并按首版未知格不可通行的策略另设场景。
+
+#### 7.8.6 A 批文件和函数，按一次任务阅读
+
+1. `rov_bringup/launch/hippo_nmpc.launch → nmpc.launch` 透传 `reference_mode`。缺省为 `line`；显式选 `fixed_s` 进入固定曲线实验。`hippo_nmpc.yaml` 提供偏移比、起步速度和朝向容差。`rov_control_ros/src/nmpc_parameters.cpp::loadNmpcConfig()/validateRuntimeConfig()` 在启动时检查配置。
+2. `rov_control_ros/src/nmpc_node.cpp::onGoal()` 用既有 home 变换把目标转为世界系；固定曲线模式将实测速度和姿态交给 `LinePathPlanner::plan()` 检查前进起步条件。起点为此时实测艇位，目标为变换后的 XY 与起点 Z。此处的直线只提供弦方向、长度和端点。
+3. `rov_control_core/include/rov_control_core/planning/spline_reference.h` 声明曲线持有的数据；`src/planning/spline_reference.cpp::SplineReference::create()` 在弦上安排十个控制点，中间两个向左右各偏移弦长乘偏移比。首末各三点重合，保证静止起停；用控制点凸包检查活动盒，用一至三阶差分选择满足速度、加速度、可选 jerk 和偏航速度界的保守节点间隔。A 批限定在低速、有限起始航向误差下前进。道路障碍、任意控制点消息和运行中换轨属于 B/C。
+4. `evaluate()` 按所在节点区间计算三次基函数及导数；`sample()` 把段内导数换成每秒的速度、加速度，按世界速度切线给航向和机体偏航角速度。静止端点从相邻直行段取得唯一朝向。`arcLength()` 积分速度范数供沿线里程记录。`timed_reference.h/.cpp::sampleHorizon()` 是直线和样条共用的整窗入口；传入预计执行的任务时间，以 0.10 s 采 16 个 `ReferenceSample`。跨过终点后位置和姿态保持，速度和加速度为零，时间继续递增。
+5. `NmpcNode::makeJob()` 把实际输入历史预测到同一执行时刻，再把预测初态和参考窗送到 `NmpcWorker`。`nmpc_problem.cpp` 打包水平位置/速度、姿态及机体角速度供 IPOPT 求解。`acceptResult()/publishCommand()` 检查执行时刻、约束和反馈，按分配结果发布第一步推力并记录。每 100 ms 重复；`publishDisplay()` 另从同一参考读整条曲线，`publishDiagnostics()` 报告模式、轨迹时长、周期、耗时与施加估计。
+
+**数据例（数学库实跑）**。取世界起点 (2, 2, −0.5) m、艇首沿世界 +X、前方目标 0.40 m，偏移比 0.14。两侧控制点各偏移 0.056 m，曲线总时长 23.706539 s。若下一条命令的预计生效时间距任务开始 5.00 s，求解器读 5.00 到 6.50 s 的 16 点。首点 XY 为 (2.035734, 2.001009) m，XY 速度为 (0.017809, 0.001876) m/s，期望偏航速度 +0.113827 rad/s；末点 XY 为 (2.064124, 2.007251) m，XY 速度为 (0.019194, 0.006987) m/s。控制量还取决于这一拍的实测状态与上一次实际输入。操作步骤与 Gazebo 结果见 README §17.8。
+
+#### 7.8.7 下一阶段的执行顺序
+
+| 顺序 | 交付入口 | 完成检查 |
+|---|---|---|
+| B1 | `PlanarGrid` 接收人工 OccupancyGrid，固定地图原点、方向、分辨率，公布膨胀后的图 | 在空图、单柱、对角相邻占据格、完全封路上逐例核对通行判定 |
+| B2 | 只读规划预览。用全图二维 A* 选通道，沿折线选局部目标。局部初始曲线遇障时，用同一搜索实现求碰撞段的引导，按 EGO 方法优化控制点，输出次数、完整节点时间及局部样条 | RViz 同屏看膨胀占据、全局折线、局部曲线；移动已知障碍后路线随图改变，封路时报告无解。逐段复核净空、始末导数、转速和速度上限 |
+| B3 | 规划器异步返回版本化样条；参考层按节点向量采样，静态单柱交给相同 NMPC | 固定地图、起终点，比较几何净空与反馈艇身净空，分开记录规划耗时、控制超期与饱和 |
+| C1 | 同任务的已生效/待生效时间表；地图更新后选择未来边界，校验位置、速度、加速度、航向边界和可停车前缀 | 人工延迟、乱序、旧版本、stop、地图二次变更后只接受适用轨迹；新旧窗口连续 |
+| C2 | 可见 Gazebo 在同一时刻揭示同一静止柱，做刹停重规划和运动中接续对照 | 记录揭示到生效延迟、命令版本、最小实际净空及到达／制动结果；确定何时可转入声呐观测实验 |
+
+#### 已知全局地图与局部障碍怎样协作（12-07 方案）
+
+在 `rov_local_planner` 内增加 `global_grid_planner.h/.cpp`。拟议的 `GlobalGridPlanner::plan(grid,start,goal)` 返回世界系折线或无路原因，`selectLocalGoal(route,progress,lookahead)` 沿折线取前视目标。局部层的 `EgoPlanarPlanner::plan()` 管接续时刻的起始位置、速度、加速度，选时间和可执行的样条。全局折线只给方向与通道，局部平滑后仍逐段查图。两次 A* 可以复用邻居、代价与防穿角代码，区别在搜索的两个端点、范围和触发条件。
+
+第一轮共用一张人工 XY 占据图，局部查询取当前艇前方窗口。下一轮固定先验图，在指定时刻叠加一处新占据；两者统一坐标、分辨率和地图版本后再膨胀一次。若障碍影响未执行轨迹，先检查能否在当前通道内局部绕行。若通道堵死或引导失去连通性，则把新占据纳入全局搜索，从当前可达位置重选通道，任务目标保留。局部与全局均失败时只执行仍有净空的制动段。每次记录目标、地图/轨迹版本、全局折线、新旧样条、真实艇位及净空。全图 A* 是本项目对已知地图任务的扩展；EGO 原仓的 `planGlobalTraj()` 生成多项式全局参考，优化器中的 A* 搜碰撞区段。[EGO 全局参考](https://github.com/ZJU-FAST-Lab/ego-planner/blob/bfda51284c8c1b476043255a8145ef925a3778a5/src/planner/plan_manage/src/planner_manager.cpp) · [EGO 区段搜索](https://github.com/ZJU-FAST-Lab/ego-planner/blob/bfda51284c8c1b476043255a8145ef925a3778a5/src/planner/bspline_opt/src/bspline_optimizer.cpp)
+
+<a id="two-auv-platforms"></a>
+
+### 7.9 Hippo 与 Pixhawk 八推进器 AUV 共用一套工程（2026-12-06 设计）
+
+用户给出的第二平台采用 Pixhawk、八个推进器、DVL、深度计、GPS 和声呐。先按八桨主动推进设计，滑翔机提供已开发的 ESKF 数学核心。若第二平台也有浮力泵、移动质量块或推进/滑翔模式切换，再为这些执行器建立独立的动力学与任务模式。当前没有第二平台的推进器几何、推力曲线和整艇参数。
+
+#### 现有状态从哪里来
+
+| 场景 | 已有输入、算法及输出 | 对迁移的影响 |
+|---|---|---|
+| Hippo S 弯仿真 | `hippo_nmpc.launch` 指定 `fake_state_estimation=true`。外部 `fake_state_estimator.cpp::OnOdometry()` 原样转发 `ground_truth/odometry → odometry`。本地 `StateAdapter::convert()` 校验帧与时间并将机体系线速度转为世界系。 | S 弯验证了跟踪控制。下一步用同一条真值作对照，给估计器单独喂有噪和延迟的观测。 |
+| Hippo 真机只读定位 | `FusionNode` 收 IMU、压力和 AprilTag 相机位姿。`HippoFusion::pushImu()/feedObservations()/updateReadiness()` 用 USTROV 的 `Ekf` 预测与更新，视觉和压力配对以建立高度基准。节点分发 `state/pose`、`state/velocity_body`、home 位姿与诊断。 | 当前 home 和 READY 对视觉有依赖。输出帧含 `vision_world`；接控制需正式发布同戳 Odometry、有效性和已定义的帧变换。实机融合尚未验收 READY/home，NMPC 目前仅接受仿真时钟。 |
+| 旧 STM32 滑翔机 | 远端 master `226b3e9`，`ug_estimation/core` 维护 NED 位置和速度、body→NED 四元数、陀螺与加计零偏。15 维误差状态；IMU 预测、压力深度（含安装杆臂）、加计倾斜、磁航向有实现，GPS、DVL 更新函数直接返回 false。嵌入式初始化、传感器调用和健康统计在 `src/embedded`。 | 提取纯 C++/Eigen 数学层，设单一维护源、固定版本；嵌入式和 ROS 分别提供输入适配。保留现有固件接口。新艇的 DVL、GPS 需新增真实观测模型和测试。 |
+
+[仿真入口](../src/rov_bringup/launch/hippo_nmpc.launch) · [实艇融合](../src/rov_state_estimation/src/hippo_fusion.cpp) · [输出节点](../src/rov_state_estimation/src/fusion_node.cpp) · [状态适配](../src/rov_control_ros/src/state_adapter.cpp) · [滑翔机核读版本](https://github.com/Frrrrrrrrrank/Underwater-Glider/blob/226b3e96fdb5faaae4b2acf3ba3bd65fb94f39c8/software/Glider-App/estimation/ug_estimation/src/core/eskf.cpp#L201)
+
+#### Pixhawk 与 Jetson 的估计分工（新艇）
+
+12-07 用户倾向把新艇的自研 ESKF 部署在 Jetson、本仓维护。按此优先设计：飞控原有 EKF2 继续运行并提供对照，Jetson 的 `rov_state_estimation` 新增独立节点，使用源时刻的 IMU、压力深度、DVL 对地速度和水面 GPS。闭环前先在目标链路验证消息时效和状态精度。两路分别记录，规划与跟踪读经选择的同一状态源。
+
+PX4 v1.16 默认 DDS 表有 `/fmu/out/vehicle_odometry` 和 `/fmu/in/vehicle_visual_odometry`，EKF2 的外部观测可配置速度融合；DVL 走这个入口需由 Jetson 明确适配观测、坐标、质量和时间，实测融合标志与失锁行为。水压需转换成有基准的深度或高度并验证融合方式。Jetson 消费传感器或飞控估计本身无需重写 EKF2。若板上所用固件没有导出必需原始话题，优先检查已有接口或传感器直连 Jetson，再决定是否调整飞控 DDS 导出并重编。此前设备实收到的 `sensor_baro` 并非 v1.16.0 默认表中的输出，新艇须按实际固件核验。[官方 DDS 表](https://github.com/PX4/PX4-Autopilot/blob/v1.16.0/src/modules/uxrce_dds_client/dds_topics.yaml) · [PX4 外部估计输入](https://docs.px4.io/v1.16/en/ros/external_position_estimation) · [本地只读桥](../src/rov_bringup/launch/sensors_readonly.launch)
+
+<a id="jetson-estimation-plan"></a>
+
+#### Jetson 的实现位置、输入时刻和验收顺序（12-07 方案）
+
+| 批次与拟改文件（相对 `ROV_Control/src`） | 函数、数据流和交付检查 |
+|---|---|
+| 1. `rov_state_estimation` 增 `px4_sample_adapter.h/.cpp`，`rov_bringup` 增 `auv8_estimation.launch` 和 `auv8_estimation.yaml` | `decodeImu()` 从原始 DDS 消息取 FRD 角速度、比力、两者各自采样时刻、积分周期和削顶标志，返回有效样本与质量；`decodePressure()` 选定已确认的水压设备，使用有效采样时刻和水面零点。节点配置选择已同步时间戳或已核验的时钟映射。一台艇只运行一个 XRCE Agent。按源时间单调性、有效采样覆盖和接收间隔核对日志。 |
+| 2. `rov_state_estimation` 新建独立 `auv_eskf_node.h/.cpp` 与入口，更新 `CMakeLists.txt/package.xml`，链接固定版本纯 C++/Eigen 数学核心 | `onImu()/onDepth()/onDvl()/onGps()` 校验设备输入、坐标及源时刻。`processUntil()` 持有滤波状态、队列及有界历史，按采样时间调用 `Eskf::predictImu()/updateDepth()/updateDvl()/updateGps()`；落在历史窗口内的迟到观测在对应时刻更新并重放 IMU 和其后已接收观测，超窗记录拒绝。核心使用 NED/FRD；DVL 先做锁底、轴向和杆臂处理，GPS 先投影为水面本地 NE。滑翔机版 DVL/GPS 入口仍待实现，首轮用合成输入检验误差和门控。 |
+| 3. 同一新节点 `publishOdometry()` 和健康诊断、`rov_bringup` 的平台 remap | 输出同戳的本地位姿、FLU 机体速度/角速度、协方差和有效性，记录最后融合观测年龄、迟到/拒绝/重置。状态发布到艇内 `state/eskf/odometry`，导航与控制按启动配置选择活动源；飞控估计另行录包。对照独立参考检查静止、直线、原地转动、DVL 失锁及 GPS 重捕。 |
+| 4. `rov_control_ros` 接口接续 | 复用 `StateAdapter::convert()` 与 `NmpcNode::makeJob()` 的采样时刻、预测时刻语义。用 bag/仿真先验证。现有 NMPC 构造函数要求 `use_sim_time=true`，真实 Jetson 时钟、状态健康门控以及八桨模型和分配需单独接入。 |
+
+USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍可复用其传感器桥做观测对照。当前桥的 `Px4StampToRos()` 用首条非零输入的“本机收到时刻 − 输入戳”估计偏移；`OnSensorCombined()` 对角速度和加速度写同一戳。首帧在途时间会混入偏移，桥后 stamp 与到达时刻的差值只能反映部分变化。新艇直接订阅同一个 Agent 提供的原始 `px4_msgs`，保留加计相对陀螺的时差。PX4 v1.16 的 XRCE 默认可以同步时间，按实机配置确认同步状态与偏移不确定度，避免二次对时。DVL 若提供以太网和测量时刻，则优先接 Jetson，并单独对齐其时钟。延迟统计采用同一时间基准，Jetson 内各处理步骤用单调钟计时。[上游桥](../../USTROV/ustrov_ws/src/ustrov_core/src/px4_sensor_bridge.cpp) · [PX4 时间同步](https://docs.px4.io/v1.16/en/middleware/uxrce_dds) · [SensorCombined 字段](https://docs.px4.io/v1.16/en/msg_docs/SensorCombined)
+
+只读录两组（空闲、规划和 NMPC 同负载），记录源采样、Jetson 回调、最后传播到的 IMU 时刻、状态发布及控制消费。分别算到达延迟、控制读到的状态年龄、各观测年龄、最大 IMU 缺口与 P50/P95/P99；用同一份数据比较按时间到达和按源时刻更新时的速度、航向及位置误差。现有 Hippo 仿真状态年龄上限 20 ms、到执行时刻的预测上限 120 ms、控制周期 100 ms；仅作初始参照。固定延时可按采样时刻处理，观测迟到、长尾丢帧和未观测区间仍需在控制预算内验证。
+
+#### 共用的数据和需要区分的能力
+
+| 层 | 共用 | 按平台、任务选择 |
+|---|---|---|
+| 导航 | 同一条轨迹的规划和跟踪共用一个活动状态源。`odometry` 发布同一时刻的位姿、机体系 twist 和有依据的协方差。配套状态报告本地位置、地速、深度、航向的有效性、最近观测年龄、来源及重置序号。 | Hippo 仿真用真值，Hippo 实验用已有 USTROV + 标签后端。新艇优先开发 Jetson 自研 ESKF，并行记录飞控 EKF2；闭环使用经独立参考验证的状态源。航向由已标定的航向观测或显式局部初始航向定义。 |
+| 规划和轨迹 | 统一目标、坐标、有效时间、轨迹版本和未来参考窗口。第一步共用已实现的水平固定 S 弯，以后共用地图查询、二维搜索和有时间的轨迹。 | 平台提供艇身包络、可用运动轴、航向策略、速度/转速/制动范围。前进型艇的航向通常随切线转；能横移的八桨艇可为巡检保持独立艇首方向。二维任务与全三维规划各自声明能力。 |
+| 控制和分配 | 复用状态预测到执行时刻、求解调度、时效检查、记录和反馈。平台明确期望及实际可实现的机体合力/力矩。 | Hippo 现用 13 状态、4 个广义输入，水平误差代价；对照 `HippoDynamics`、`HippoAllocator` 和 CasADi 符号模型。八桨艇需自己的水动力、重浮心、八桨位置轴向、正反推界/死区和通道映射。 |
+| 输出 | 控制算法输出带单位的期望/可实现力；一个任务只有一条执行输出链。 | Gazebo 桥与真实 PX4 输出适配分开。若伴随计算机已分配到每桨，飞控按确认过的逐通道命令执行，避免重复混控；若选择飞控分配，则由飞控持有最终分配权。 |
+
+拟以 XML launch/YAML 分别选 `vehicle`、`state_source`、`planning_mode` 和 `map_source`。例如八桨艇可选 `vehicle=auv8, state_source=eskf_dvl, planning_mode=fixed_s, map_source=none`；换成 `planning_mode=local_replan, map_source=static_grid` 时用人工图测试绕行；以后把地图源设为 `sonar_grid`。在无避障任务中，启动与 READY 均不依赖声呐。在需要避障的任务中，缺图或图过期要触发任务约定的等待/制动。DVL 锁底测速独立于前视声呐的障碍地图。这些组合名是拟议接口；现行可运行的规划开关仍是 `reference_mode=line|fixed_s`。
+
+#### 接 DVL 改哪几处
+
+1. **ROS 驱动适配。** 在 `rov_state_estimation` 附近加 C++ DVL 输入，保留设备源时刻、速度、协方差、锁底质量、跟踪模式和坐标系。平台配置记录 DVL 相对 IMU/参考原点的旋转和平移、设备时钟与 ROS/PX4 时钟的换算。参考工作区 PanorAUV 的 `dvl_bridge.py`；该实现用接收时刻、直接把原速度标为 base_link，新艇不能据此认定安装方向已补偿。设备若已旋转输出，记录约定以避免双重变换。
+2. **数学更新。** 在共享 ESKF 的 `Eskf::updateDvl()` 实现锁底速度更新。若已将测量轴转到机体系，预测 DVL 安装点地速为 `R_NBᵀ v_N + ω_B × r_BD`。其中 `R_NB` 为机体到 NED 的旋转，`v_N` 为 IMU 参考原点的对地线速度（m/s），`ω_B` 为扣除陀螺零偏的机体角速度（rad/s），`r_BD` 为 IMU 原点指向 DVL 的机体系位移（m）。使用一致的速度符号，按误差注入约定推导雅可比，旋转测量协方差，做创新门控。锁底丢失跳过该观测，并增长不确定度；对水速度需要另建含水流的模型。设备积分轨迹与其原始速度相关，首版只融合锁底速度。
+3. **时序与初始化。** 在估计节点按测量时刻排队。首版离线重放可按源时间排序；在线对迟到数据采用有界历史回放（或明确拒收过期数据），输出推进到当前有效状态时刻，并报告测量年龄。当前滑翔机部分观测函数忽略传入的时刻。新艇单独配置水面压力零点、GPS 原点与航向初始化。GPS 有有效水面定位时把经纬度投影到本地 N/E，补天线杆臂后走 `updateGps()`；水下允许 GPS 中断。DVL 提供地速、积分得到相对位移，绝对水平位置与地理航向仍取决于可用锚点、机动及误差增长。GPS 重捕后保持局部控制坐标连续，通过世界到局部的变换或显式重置事件处理修正。
+4. **对外契约。** 内部 ESKF 可继续 NED/FRD，发布时把位置、速度、姿态和协方差一起换算到约定的 ROS 世界系与 FLU 机体系。标签世界可能仅局部 Z 向上；有地理标定才赋予东/北含义。控制器按任务检查状态质量；只新增 DVL 时，规划器、B 样条、NMPC 求解公式和分配器均无须了解 DVL 协议。[Jazzy Odometry 定义](https://github.com/ros2/common_interfaces/blob/jazzy/nav_msgs/msg/Odometry.msg) · [PX4 坐标和时钟](https://docs.px4.io/v1.16/en/ros2/user_guide.html#ros-2-px4-frame-conventions)
+
+#### 八桨改动与实施顺序
+
+先把每个执行器的安装方向和相对统一参考点的位置列成几何表；每桨单位推力产生的力和力矩构成分配矩阵的一列。八个纵向相同的桨也不能产生侧向力。根据矩阵的秩、方向可用推力、单桨饱和和推力曲线确定受控轴，再确定水平或含定深任务。在六分量合力目标下，八个桨力一般有冗余，使用带单桨上下界的分配，返回实现的合力和饱和残差。现有八槽 ROS 消息只写前四桨。原 Hippo NLP 还硬编码四输入、每阶段步幅 17、逆矩阵乘输入的四桨限值；数值预测、符号动力学、求解结果拆包、预报显示与执行历史必须一起适配。八桨版可用逐桨推力作优化量并映射为机体合力，从而令求解端和执行端使用同一组推力界；先量一次完整周期耗时。[原模型与优化约束](../src/rov_control_core/src/nmpc/nmpc_problem.cpp) · [原四桨分配](../src/rov_control_core/src/tracking/hippo_allocator.cpp)
+
+| 批次 | 可单独执行的工作 | 验证与交付 |
+|---|---|---|
+| 1 共用状态入口 | 保留现有 Hippo 基线；先定义帧/原点、时钟、Odometry/健康状态和平台配置。用真值与仅记录的估计流分别跑同一上层输入。 | 单一状态发布源；轴向、单位、时间与质量一致。已有 Hippo 直线和 S 弯回归。 |
+| 2 八桨估计 | 纯数学 ESKF 与板级代码分开。用合成数据或录包测试 IMU、压力、锁底 DVL、水面 GPS，先在伴随计算机上只读运行。 | 静止、直行、偏心安装原地转向、DVL 失锁、迟到、上浮 GPS 重捕；按观测保存创新、接受原因、速度/位置误差和重置。 |
+| 3 八桨控制 | 独立几何表、水动力与执行输出。先给八桨仿真真值和与 Hippo 相同的水平 S 弯，使估计和控制问题可分辨，再换实际估计。 | 单轴、组合受力、饱和与故障通道的数值检查；报告跟踪误差、可实现合力及控制超期。确认垂向能力后再加定深。 |
+| 4 可选避障 | §7.8 的人工地图单柱工作可与第 2、3 批并行。两平台分别提供膨胀半径、制动与转向约束；最后接声呐地图。 | 同一平台在无地图任务下正常运行；有图时检查净空、换轨与缺图策略。两艇分别验收，不沿用另一艇的误差或制动数据。 |
 
 ## 8. 既有PD基线验证与完成范围
 

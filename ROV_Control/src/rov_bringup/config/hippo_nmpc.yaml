@@ -11,6 +11,10 @@
 
     # 预测段数。15 段控制输入对应 16 个状态/参考节点，包含起点和窗口末端。
     horizon: 15
+    # 无障碍 S 弯试验的几何与起步门槛；通过 launch 的 reference_mode:=fixed_s 选择。
+    s_curve_offset_ratio: 0.14
+    s_curve_start_speed_mps: 0.03
+    s_curve_start_heading_rad: 0.20
     # 控制更新周期及单个预测段长度 [s]。前视时间 = horizon × sample_period_s = 1.5 s。
     sample_period_s: 0.10
     # 每个预测段分成几个 RK4 积分子步。当前 0.10/8 = 12.5 ms，仅用于模型内部积分。

@@ -6,6 +6,7 @@
 #pragma once
 #include "rov_control_core/nmpc/execution_timing.h"
 #include "rov_control_core/planning/quintic_trajectory.h"
+#include "rov_control_core/planning/spline_reference.h"
 #include "rov_control_core/tracking/planar_tracker.h"
 #include "rov_control_ros/nmpc_worker.h"
 #include "rov_control_ros/state_adapter.h"
@@ -30,6 +31,9 @@ struct NmpcRuntimeConfig
   rov_control_core::WorkspaceBounds bounds;
   std::string world_frame, body_frame, home_frame;
   bool shadow = true;
+  std::string reference_mode = "line";
+  double s_curve_offset_ratio = 0.14;
+  double s_curve_start_speed_mps = 0.03, s_curve_start_heading_rad = 0.20;
   double stop_origin_z_W_m = -0.15;
   double max_speed_mps = 1, max_tilt_rad = 0.4, max_angular_speed_radps = 2;
 };
@@ -75,7 +79,7 @@ private:
   rov_control_core::HippoAllocator allocator_;
   std::optional<rov_control_core::RobotState> state_;
   std::optional<rov_control_core::HomeFrame> home_;
-  std::optional<rov_control_core::QuinticTrajectory> trajectory_;
+  std::unique_ptr<rov_control_core::TimedReference> trajectory_;
   std::deque<rov_control_core::AppliedInputSample> history_;
   std::optional<NmpcJob> pending_;
   std::optional<NmpcReply> candidate_, last_reply_;

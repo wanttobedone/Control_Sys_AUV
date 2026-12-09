@@ -104,15 +104,15 @@ struct ReferenceSample
   double v_s_mps = 0.0;
   // 参考沿线加速度 d²s/dt² [m/s²]
   double a_s_mps2 = 0.0;
-  // 世界系参考位置 p0 + d*s [m]
+  // 世界系参考位置 [m]，直线时为 p0 + d*s，曲线时直接求样条值
   Eigen::Vector3d p_W = Eigen::Vector3d::Zero();
-  // 世界系参考速度 d*v_s [m/s]
+  // 世界系参考速度 [m/s]，与非零运动时的曲线切线同向
   Eigen::Vector3d v_W = Eigen::Vector3d::Zero();
-  // 世界系参考加速度 d*a_s [m/s²]
+  // 世界系参考加速度 [m/s²]，弯道还含改变速度方向的法向分量
   Eigen::Vector3d a_W = Eigen::Vector3d::Zero();
-  // 参考姿态，首版沿轨迹保持不变
+  // 参考姿态，直线模式固定，水平 S 弯按切线方向更新偏航
   Eigen::Quaterniond q_WB_des = Eigen::Quaterniond::Identity();
-  // 参考机体系角速度，首版为零
+  // 参考机体系角速度 [rad/s]，水平 S 弯使用 z 分量
   Eigen::Vector3d omega_B_des = Eigen::Vector3d::Zero();
 };
 

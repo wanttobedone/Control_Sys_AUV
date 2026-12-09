@@ -15,11 +15,12 @@
 #include <vector>
 
 #include "rov_control_core/planning/line_path.h"
+#include "rov_control_core/planning/timed_reference.h"
 
 namespace rov_control_core
 {
 
-class QuinticTrajectory
+class QuinticTrajectory : public TimedReference
 {
 public:
   // 输入：有效路径、运动学限制、固定参考姿态 q_WB。
@@ -35,17 +36,9 @@ public:
   // 输入：从轨迹起点开始计时的 t [s]。
   // 输出：同一时刻的位置、速度、加速度和姿态参考。
   // t<=0 保持起点，t>=T 保持终点；两侧保持段的速度/加速度均为零。
-  Result<ReferenceSample> sample(double time) const;
+  Result<ReferenceSample> sample(double time) const override;
 
-  // 输入：起始时间 [s]、采样间隔 [s]、点数和预先设置好 size 的数组。
-  // 输出：out[0..count-1] 中的未来参考；超出轨迹末端时填终点静止参考。
-  // 不 resize、不申请临时数组；失败时整个 out 保持原值。
-  Status sampleHorizon(double time,
-                       double timeStep,
-                       std::size_t count,
-                       std::vector<ReferenceSample> &out) const;
-
-  double duration() const;      // 查询总时间 T [s]
+  double duration() const override;  // 查询总时间 T [s]
   const LinePath &path() const;  // 查询几何路径，不允许修改内部路径
 
 private:
