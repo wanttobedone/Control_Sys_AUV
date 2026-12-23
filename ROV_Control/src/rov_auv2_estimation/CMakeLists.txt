@@ -1,0 +1,83 @@
+cmake_minimum_required(VERSION 3.16)
+project(rov_auv2_estimation VERSION 0.1.0 LANGUAGES C CXX)
+
+option(AUV2_WITH_AMENT "Build a ROS 2 package, otherwise build portable C++ only" ON)
+find_package(Eigen3 3.3 REQUIRED NO_MODULE)
+find_package(yaml-cpp REQUIRED)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# 固定的纯数学副本，无嵌入式入口，不链接四桨 Eigen 插件。
+add_library(auv2_filter STATIC
+  vendor/ug_estimation/src/core/eskf.cpp
+  src/dvl_update.cpp src/px4_sample_adapter.cpp src/auv_eskf.cpp src/session.cpp)
+target_include_directories(auv2_filter PUBLIC include vendor/ug_estimation/include)
+target_link_libraries(auv2_filter PUBLIC Eigen3::Eigen)
+target_compile_options(auv2_filter PRIVATE -Wall -Wextra -Wpedantic)
+add_library(auv2_config STATIC src/config.cpp)
+target_link_libraries(auv2_config PUBLIC auv2_filter yaml-cpp)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(GTest REQUIRED)
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}")
+  foreach(test_name sample_adapter auv_eskf)
+    add_executable(test_${test_name} test/test_${test_name}.cpp)
+    target_link_libraries(test_${test_name} PRIVATE auv2_config GTest::gtest_main)
+    target_compile_definitions(test_${test_name} PRIVATE
+      AUV2_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../rov_bringup/config/auv2_estimation.yaml")
+    add_test(NAME ${test_name} COMMAND test_${test_name}
+      "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/${test_name}.xml")
+  endforeach()
+endif()
+
+if(NOT AUV2_WITH_AMENT)
+  return()
+endif()
+find_package(ament_cmake REQUIRED)
+find_package(px4_msgs QUIET)
+# 四桨 underlay 可能只有 VehicleStatus v1。默认在这种环境只运行离线数学测试。
+set(has_auv2_interface OFF)
+if(px4_msgs_FOUND AND EXISTS "${px4_msgs_DIR}/../msg/VehicleStatus.msg")
+  file(STRINGS "${px4_msgs_DIR}/../msg/VehicleStatus.msg" status_version
+    REGEX "MESSAGE_VERSION[ ]*=[ ]*[45]([ #].*)?$")
+  if(status_version)
+    set(has_auv2_interface ON)
+  endif()
+endif()
+option(AUV2_WITH_PX4 "Require the read-only PX4 node and MCAP reader" ${has_auv2_interface})
+if(AUV2_WITH_PX4)
+  if(NOT has_auv2_interface)
+    message(FATAL_ERROR "AUV2 needs a separate px4_msgs overlay with VehicleStatus v4 or v5")
+  endif()
+  find_package(rosidl_default_generators REQUIRED)
+  foreach(dependency rclcpp rosbag2_cpp rosbag2_storage rosidl_typesupport_cpp std_msgs geometry_msgs)
+    find_package(${dependency} REQUIRED)
+  endforeach()
+  rosidl_generate_interfaces(${PROJECT_NAME}
+    "msg/AuvEstimate.msg" "msg/BottomTrack.msg" "msg/PressureSource.msg"
+    DEPENDENCIES std_msgs geometry_msgs)
+  rosidl_get_typesupport_target(auv2_support ${PROJECT_NAME} rosidl_typesupport_cpp)
+  add_executable(auv2_estimation_node src/auv_estimation_node.cpp)
+  ament_target_dependencies(auv2_estimation_node rclcpp px4_msgs)
+  target_link_libraries(auv2_estimation_node auv2_config "${auv2_support}")
+  add_library(auv2_mcap STATIC src/recording.cpp)
+  ament_target_dependencies(auv2_mcap rclcpp px4_msgs rosbag2_cpp rosbag2_storage rosidl_typesupport_cpp)
+  target_link_libraries(auv2_mcap auv2_config "${auv2_support}")
+  add_executable(auv2_replay src/replay.cpp)
+  target_link_libraries(auv2_replay PRIVATE auv2_mcap)
+  if(BUILD_TESTING)
+    add_executable(test_recording test/test_recording.cpp)
+    target_link_libraries(test_recording PRIVATE auv2_mcap GTest::gtest_main)
+    target_compile_definitions(test_recording PRIVATE
+      AUV2_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/../rov_bringup/config/auv2_estimation.yaml")
+    add_test(NAME recording COMMAND test_recording
+      "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/recording.xml")
+  endif()
+  install(TARGETS auv2_estimation_node auv2_replay RUNTIME DESTINATION lib/${PROJECT_NAME})
+  ament_export_dependencies(rosidl_default_runtime)
+else()
+  message(STATUS "AUV2 portable filter only. For the node use -DAUV2_WITH_PX4=ON with matching px4_msgs.")
+endif()
+ament_package()

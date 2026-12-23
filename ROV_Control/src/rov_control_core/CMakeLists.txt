@@ -20,6 +20,7 @@ add_library(${PROJECT_NAME}
   src/planning/timed_reference.cpp
   src/tracking/planar_tracker.cpp
   src/tracking/hippo_allocator.cpp
+  src/tracking/auv2_allocator.cpp
   src/prediction/hippo_dynamics.cpp
   src/prediction/rk4_predictor.cpp
 )
@@ -43,6 +44,8 @@ endif()
 option(ROV_CORE_BUILD_PREDICTION_DEMO "Build the YAML/CSV prediction example" ON)
 if(ROV_CORE_BUILD_PREDICTION_DEMO)
   find_package(yaml-cpp REQUIRED)
+  add_executable(auv2_allocation_demo examples/auv2_allocation_demo.cpp)
+  target_link_libraries(auv2_allocation_demo PRIVATE ${PROJECT_NAME} yaml-cpp)
   add_executable(hippo_prediction_demo examples/hippo_prediction_demo.cpp)
   target_link_libraries(hippo_prediction_demo PRIVATE ${PROJECT_NAME} yaml-cpp)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -51,7 +54,7 @@ if(ROV_CORE_BUILD_PREDICTION_DEMO)
 endif()
 
 # CTest 负责运行测试程序；GoogleTest 负责程序内部的用例。
-# 4个CTest入口分别运行规划、跟踪/分配、连续模型和RK4预测的GoogleTest用例。
+# 八桨配置由独立演示工具读取，数学库保持纯 Eigen。
 include(CTest)
 option(ROV_CORE_BUILD_NMPC "Build the standalone CasADi/IPOPT nonlinear controller" OFF)
 if(ROV_CORE_BUILD_NMPC)
@@ -94,6 +97,13 @@ if(BUILD_TESTING)
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}")
   add_test(NAME path_trajectory COMMAND test_path_trajectory
     "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/path_trajectory.xml")
+  find_package(yaml-cpp REQUIRED)
+  add_executable(test_auv2_allocator test/test_auv2_allocator.cpp)
+  target_link_libraries(test_auv2_allocator PRIVATE ${PROJECT_NAME} GTest::gtest_main yaml-cpp)
+  target_compile_definitions(test_auv2_allocator PRIVATE
+    AUV2_DRAWING="${CMAKE_CURRENT_SOURCE_DIR}/../rov_bringup/config/auv2_thrusters.yaml")
+  add_test(NAME auv2_allocator COMMAND test_auv2_allocator
+    "--gtest_output=xml:${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}/auv2_allocator.xml")
   add_executable(test_planar_tracking test/test_planar_tracking.cpp)
   target_link_libraries(test_planar_tracking PRIVATE ${PROJECT_NAME} GTest::gtest_main)
   add_test(NAME planar_tracking COMMAND test_planar_tracking
@@ -119,7 +129,7 @@ if(ROV_CORE_WITH_AMENT)
     ament_export_dependencies(casadi)
   endif()
   if(ROV_CORE_BUILD_PREDICTION_DEMO)
-    install(TARGETS hippo_prediction_demo RUNTIME DESTINATION lib/${PROJECT_NAME})
+    install(TARGETS hippo_prediction_demo auv2_allocation_demo RUNTIME DESTINATION lib/${PROJECT_NAME})
   endif()
   if(ROV_CORE_BUILD_PREDICTION_DEMO OR ROV_CORE_BUILD_NMPC)
     install(DIRECTORY config/ DESTINATION share/${PROJECT_NAME}/config)

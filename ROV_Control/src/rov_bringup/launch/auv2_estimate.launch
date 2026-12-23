@@ -1,0 +1,21 @@
+<launch>
+  <!-- AUV2 状态估计入口。一条命令启动飞控串口通信和只读估计，不含飞控写入、执行器、混控或 PID。 -->
+  <arg name="vehicle" default="auv2"/>
+  <arg name="config" default="$(find-pkg-share rov_bringup)/config/auv2_estimation.yaml"/>
+  <!-- 同一串口只能由一个 Agent 占用。已有 Agent 在运行时传 start_agent:=false。 -->
+  <arg name="start_agent" default="true"/>
+  <arg name="agent" default="$(env HOME)/.local/bin/MicroXRCEAgent"/>
+  <arg name="agent_device" default="/dev/ttyTHS1"/>
+  <arg name="agent_baudrate" default="921600"/>
+
+  <!-- 话题只走本机共享内存，避免和同一网络里四桨艇的同名 /fmu 话题混在一起。 -->
+  <set_env name="FASTDDS_BUILTIN_TRANSPORTS" value="SHM"/>
+  <!-- Agent 自带 Fast DDS。去掉 LD_LIBRARY_PATH，防止它误加载 ROS 的同名库。 -->
+  <executable if="$(var start_agent)" name="micro_xrce_agent" output="screen"
+    cmd="env -u LD_LIBRARY_PATH $(var agent) serial --dev $(var agent_device) -b $(var agent_baudrate) -v 4"/>
+
+  <node pkg="rov_auv2_estimation" exec="auv2_estimation_node" name="estimation"
+        namespace="$(var vehicle)" output="screen">
+    <param name="config" value="$(var config)"/>
+  </node>
+</launch>

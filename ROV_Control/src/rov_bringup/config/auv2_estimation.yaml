@@ -1,0 +1,50 @@
+# 台架起点。以下噪声、限值及安装偏移是离线初值，未做八桨实艇辨识。
+# 只读上锁测试，不输出控制命令。配置在启动时读取，修改后需重启节点。
+frame: FRD
+clock: synchronized_us
+gravity_m_s2: 9.81
+timing:
+  status_timeout_us: 1500000
+  max_age_us: 150000
+  max_clock_lead_us: 2000
+  max_imu_interval_us: 20000
+  gyro_coverage_tolerance_us: 150
+  accel_coverage_tolerance_us: 3500
+  history_us: 300000
+alignment:
+  samples: 300
+  min_duration_us: 5000000
+  gyro_limit_rad_s: 0.03
+  accel_tolerance_m_s2: 0.4
+  max_scatter_m_s2: 0.12
+  relative_yaw_rad: 0.0
+  # 每组三轴的初始方差。顺序为位置、速度、右姿态误差、陀螺零偏、加计零偏。
+  variances: [1.0, 0.25, 0.01, 0.0001, 0.04]
+noise:
+  # 连续白噪声和偏置随机游走密度，SI 单位除以 sqrt(Hz)。
+  gyro: 0.001
+  accel: 0.01
+  gyro_bias: 0.00002
+  accel_bias: 0.0002
+pressure:
+  # 本艇外置 MS5837 的设备号，2026-12-23 实机核对。它由 I2C 口、地址和驱动类型决定，换口后重新核对。
+  # 写 0 表示不用水压，深度保持无效。禁止按话题序号猜测或回退到内置气压。
+  water_id: 5142033
+  air_id: 4028193
+  max_air_age_us: 600000
+  max_sample_delay_us: 50000
+  density_kg_m3: 1000.0
+  # 固定参考气压 101300 Pa（AdapterConfig::kSurfacePa），不在启动或断流时归零。
+  timeout_us: 250000
+  arm_frd_m: [0.0, 0.0, 0.0]
+  variance_m2: 0.0025
+  nis_gate: 6.635
+dvl:
+  enabled: false
+  # DVL 测点相对估计原点的杆臂。下方矩阵按行把传感器轴旋转到艇体 FRD。
+  arm_frd_m: [0.0, 0.0, 0.0]
+  rotation_frd_sensor: [1,0,0, 0,1,0, 0,0,1]
+  timeout_us: 500000
+  lock_samples: 3
+  gyro_variance: 0.0001
+  nis_gate: 11.345

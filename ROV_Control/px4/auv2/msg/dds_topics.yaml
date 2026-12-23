@@ -1,0 +1,17 @@
+# PX4 672f8660e0 的附加 DDS 发布表，必须与默认表一起输入生成器。
+# 通过 EXTERNAL_MODULES_LOCATION 指向上级 auv2 目录。此表不增加下行订阅。
+# 这里用 uORB 基名，生成器追加实例数字。禁止省略第一路的 instance。
+# rate_limit 单位 Hz，只限转发频率。本文件不会启动驱动，也不会更改飞控参数。
+# 这个文件实际上是给 PX4 编译固件用的。 放在自己的控制仓里是为了方便版本管理
+publications:
+  - topic: /fmu/out/sensor_baro
+    type: px4_msgs::msg::SensorBaro
+    instance: 0
+    rate_limit: 20
+  - topic: /fmu/out/sensor_baro
+    type: px4_msgs::msg::SensorBaro
+    instance: 1
+    rate_limit: 20
+  - topic: /fmu/out/vehicle_air_data
+    type: px4_msgs::msg::VehicleAirData
+    rate_limit: 5

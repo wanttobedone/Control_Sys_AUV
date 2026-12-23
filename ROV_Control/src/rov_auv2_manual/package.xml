@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rov_auv2_manual</name>
+  <version>0.1.0</version>
+  <description>Wired AUV2 manual input and thruster preview. No actuator output.</description>
+  <maintainer email="maintainer@example.invalid">ROV_Control maintainer</maintainer>
+  <license>TODO</license>
+  <buildtool_depend>cmake</buildtool_depend>
+  <test_depend>libgtest-dev</test_depend>
+  <test_depend>python3</test_depend>
+  <export><build_type>cmake</build_type></export>
+</package>
