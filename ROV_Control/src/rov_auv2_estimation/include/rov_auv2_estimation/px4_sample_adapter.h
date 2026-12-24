@@ -58,6 +58,9 @@ struct ImuSample
   Time accel_right_dt_us = 0;
   Vec3 gyro_frd_rad_s = Vec3::Zero();
   Vec3 accel_frd_m_s2 = Vec3::Zero();
+  // 由会话在本步入队时记录。当时持续上锁的起点，0 表示状态未知或未上锁。
+  // 历史重算使用该步自己的记录，不能从当前飞控状态反推。
+  Time disarmed_since_us = 0;
 };
 
 struct RawBaro

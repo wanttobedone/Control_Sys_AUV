@@ -18,6 +18,7 @@ struct Recording
   std::uint64_t records = 0;
   // 逐条检查。曾有效的必需观测一旦失效，或对齐后重置，末帧恢复也不能通过。
   bool continuity_lost = false;
+  bool lock_lost = false; // 对齐后的上锁证据缺失，与姿态中断分开统计
   bool passed = false;
 };
 

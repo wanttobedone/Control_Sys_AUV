@@ -1,7 +1,11 @@
-# 台架估计。header 为估计时刻，局部参考系 Z 向下，X 轴由初始相对航向确定。
+# header 为估计时刻，局部参考系 Z 向下，X 轴由初始相对航向确定。
 # 有效性分开处理。没有水压时仍可展示姿态，严禁据此画 XY 轨迹。
 std_msgs/Header header
+# 本机生成本次诊断的时间。静止对齐前也可更新，不能当成 IMU 采样时刻。
+int64 report_us
 bool sources_consistent
+# 仅用于显示。status_fresh=false 时解锁状态未知，不可由 disarmed_fresh 反推。
+bool status_fresh
 bool disarmed_fresh
 bool attitude_valid
 bool absolute_heading_valid
@@ -50,5 +54,9 @@ uint32 depth_rejected
 uint32 depth_reset_count
 uint32 tilt_accepted
 uint32 tilt_rejected
+uint64 tilt_motion_skips
+# 比力方向持续与预测重力冲突，以及上锁后通过检查的弱纠偏次数。姿态传播单独标记。
+bool tilt_degraded
+uint64 tilt_weak_updates
 uint32 dvl_accepted
 uint32 dvl_rejected

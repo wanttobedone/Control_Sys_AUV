@@ -79,7 +79,8 @@ void report(const Recording &result, const SessionConfig &cfg)
             << ",\"last_gap_missing_us\":" << c.last_gap_missing_us
             << ",\"last_short_gap_us\":" << c.last_short_gap_us
             << ",\"imu_degraded\":" << session.imuDegraded()
-            << ",\"continuity_lost\":" << result.continuity_lost << ",\"passed\":" << result.passed
+            << ",\"continuity_lost\":" << result.continuity_lost
+            << ",\"lock_lost\":" << result.lock_lost << ",\"passed\":" << result.passed
             << ",\"last_imu_fault_us\":" << c.last_imu_fault_us << ",\"last_imu_fault\":\""
             << reason(c.last_imu_fault) << "\""
             << ",\"first_alignment_us\":" << result.first_alignment_us
@@ -98,6 +99,9 @@ void report(const Recording &result, const SessionConfig &cfg)
             << ",\"depth_rejected\":" << z.diagnostics.reject_depth
             << ",\"depth_reset_count\":" << z.diagnostics.depth_reset_count
             << ",\"tilt_accepted\":" << z.diagnostics.accept_tilt
+            << ",\"tilt_motion_skips\":" << z.tilt_motion_skips
+            << ",\"tilt_degraded\":" << z.tilt_degraded
+            << ",\"tilt_weak_updates\":" << z.tilt_weak_updates
             << ",\"tilt_rejected\":" << z.diagnostics.reject_tilt << ",\"dvl_check\":\""
             << reason(session.dvlCheck()) << "\"" << ",\"velocity_valid\":" << z.velocity_valid
             << ",\"dvl_accepted\":" << z.diagnostics.accept_dvl

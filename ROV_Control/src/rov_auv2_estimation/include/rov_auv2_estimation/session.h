@@ -4,7 +4,7 @@
 
 namespace rov_auv2
 {
-// 只读台架或录包会话。所有入口都必须给出同一时基的接收时间。
+// 只读估计或录包会话。飞控状态参与静止初始化，不能给执行器授予权限。
 // 目前只支持 PX4 已完成源时钟换算的情况，绝不重复加 timesync 偏移。
 struct SessionConfig
 {
@@ -55,7 +55,7 @@ class EstimationSession
 {
 public:
   explicit EstimationSession(const SessionConfig &config);
-  Check onStatus(Time stamp_us, bool disarmed, Time now_us);
+  Check onStatus(Time stamp_us, bool disarmed, Time now_us, bool known = true);
   Check onImu(const RawImu &imu, Time now_us);
   Check onAir(std::uint32_t device_id, Time sample_us, Time now_us);
   Check onPressure(const RawBaro &baro, Time now_us);
@@ -63,6 +63,7 @@ public:
               const Mat3 &covariance_sensor, Time now_us);
   void invalidateSource();
   bool locked(Time now_us) const;
+  bool statusFresh(Time now_us) const;
   bool airValid(Time now_us) const
   {
     return adapter_.airValid(now_us);
@@ -100,6 +101,8 @@ public:
 
 private:
   void observeTime(Time now_us);
+  bool acceptSensors(Time now_us) const;
+  void loseLock();
   void clearHistory(bool reset_filter = true);
   void noteShortGap(Time stamp_us, Time missing_us);
   Check interruptImu(Check cause, Time now_us, bool reset_filter = true);
@@ -110,6 +113,7 @@ private:
   Counters counts_;
   std::array<PressureDiagnostic, 2> pressure_sources_;
   Time last_receive_us_ = 0;
+  Time disarmed_since_us_ = 0;
   Time last_imu_us_ = 0; // 最新接纳的原始 IMU 源时刻，重复或迟到包不能刷新它
   Time recovery_start_us_ = 0;
   bool ever_aligned_ = false; // 一次启动只区分一次初始对齐，重新对齐不能清除运行故障
@@ -117,6 +121,7 @@ private:
   Time water_fault_us_ = 0;
   Time dvl_fault_us_ = 0;
   bool disarmed_ = false;
+  bool status_known_ = false;
   bool imu_interrupted_ = false;
   std::uint32_t air_id_ = 0;
   Check pressure_check_ = Check::Waiting;

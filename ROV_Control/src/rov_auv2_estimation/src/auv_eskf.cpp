@@ -40,9 +40,11 @@ AuvEskf::AuvEskf(const EstimatorConfig &config) : cfg_(config)
     throw std::invalid_argument("pressure.recovery_margin_m 和 recovery_speed_m_s 必须为有限正数");
   }
   if (cfg_.tilt_still_us < 0 || cfg_.tilt_interval_us <= 0 ||
+      cfg_.tilt_conflict_us < 3000000 || cfg_.tilt_conflict_us > 60000000 ||
       !positive(cfg_.tilt_gyro_limit_rad_s) || !positive(cfg_.tilt_accel_tolerance_m_s2) ||
       cfg_.tilt_accel_tolerance_m_s2 >= cfg_.gravity_m_s2 || !positive(cfg_.tilt_variance_m2_s4) ||
-      !positive(cfg_.tilt_nis_gate))
+      !positive(cfg_.tilt_nis_gate) || !positive(cfg_.tilt_transverse_limit_m_s2) ||
+      cfg_.tilt_transverse_limit_m_s2 >= cfg_.gravity_m_s2)
   {
     throw std::invalid_argument("tilt 静止时长、更新间隔、角速率、比力门限、方差或 NIS 门限无效");
   }
@@ -68,6 +70,7 @@ AuvEskf::AuvEskf(const EstimatorConfig &config) : cfg_(config)
 void AuvEskf::reset()
 {
   epoch_us_ = 0;
+  alignment_begin_us_ = 0;
   alignment_.clear();
   base_ = StateAtTime{};
   latest_ = StateAtTime{};
@@ -148,6 +151,7 @@ Check AuvEskf::align(const ImuSample &imu)
     covariance.diagonal().segment<3>(3 * i).setConstant(cfg_.initial_variance[i]);
   }
   epoch_us_ = imu.stamp_us;
+  alignment_begin_us_ = alignment_.front().stamp_us;
   latest_.stamp_us = imu.stamp_us;
   latest_.gyro = imu.gyro_frd_rad_s;
   latest_.filter.initialize(p, x, covariance);
@@ -244,7 +248,10 @@ void AuvEskf::applyDepth(const DepthSample &depth)
   latest_.pressure_m = depth.depth_m;
   const auto resets = filter.diag().depth_reset_count;
   const double seconds = double(stamp - epoch_us_) * 1e-6;
-  if (filter.updateDepth(seconds, depth.depth_m, depth.variance_m2))
+  // 使用观测时刻之前最近一次真正融合的对底速度。迟到外压重放时也按源时间决定，
+  // 避免用后续重新锁底的信息回填先前的失锁段。
+  const bool vertical_only = !recent(latest_.dvl_us, stamp, cfg_.dvl_timeout_us);
+  if (filter.updateDepth(seconds, depth.depth_m, depth.variance_m2, vertical_only))
   {
     latest_.depth_us = stamp;
     latest_.rejected_since_us = 0;
@@ -270,10 +277,55 @@ void AuvEskf::updateTilt(const ImuSample &imu)
   }
   // FRD 下静止比力指向上方。不能把加速度计的读数直接解释成水平姿态。
   // 角速率大或比力模长明显偏离 g 时只做惯导预测，运动结束后重新观察静止时间。
-  const double magnitude_error = std::abs(imu.accel_frd_m_s2.norm() - cfg_.gravity_m_s2);
-  if (magnitude_error >= cfg_.tilt_accel_tolerance_m_s2 ||
-      imu.gyro_frd_rad_s.norm() >= cfg_.tilt_gyro_limit_rad_s)
+  // 比力模长只比 g 大约 0.05 m/s² 时，水平加速仍可能达到 1 m/s²。
+  // 用当前预测姿态把局部向上单位向量转入 FRD，扣除沿该轴的投影。
+  // 真正的俯仰转动会同时带动预测和实测方向，纯平移不会。
+  const auto &x = latest_.filter.state();
+  const Vec3 up = x.q_NB.conjugate() * (-Vec3::UnitZ());
+  const Vec3 specific = imu.accel_frd_m_s2 - x.b_a;
+  const double along = specific.dot(up);
+  const double transverse = (specific - along * up).norm();
+  const double magnitude_error = std::abs(specific.norm() - cfg_.gravity_m_s2);
+  const bool conflict = along <= 0.0 || transverse >= cfg_.tilt_transverse_limit_m_s2;
+  if (!conflict)
   {
+    latest_.conflict_since_us = 0;
+  }
+  else if (latest_.conflict_since_us == 0)
+  {
+    latest_.conflict_since_us = imu.stamp_us;
+  }
+  else if (imu.stamp_us - latest_.conflict_since_us >= cfg_.tilt_conflict_us)
+  {
+    latest_.tilt_degraded = true;
+  }
+
+  // 方向差也可能来自姿态误差。仅在上锁、无明显转动、比力大小和方向稳定时
+  // 尝试弱纠偏。0.60 m/s² 是约 3.5° 的小偏差范围，不能据此纠正任意大角度。
+  // 上锁不等于绝对静止，因此仍要求三轴读数相对窗口起点没有明显变化。
+  // 对齐完成后用扣除陀螺零偏的角速度，避免把静态零偏重复计入运动门限。
+  const double angular_rate = (imu.gyro_frd_rad_s - x.b_g).norm();
+  const bool dynamic = magnitude_error >= cfg_.tilt_accel_tolerance_m_s2 || along <= 0.0 ||
+                       angular_rate >= cfg_.tilt_gyro_limit_rad_s;
+  const bool candidate = conflict && !dynamic && imu.disarmed_since_us > 0 &&
+                         imu.disarmed_since_us <= imu.stamp_us && transverse < .60 &&
+                         angular_rate < cfg_.alignment_gyro_limit_rad_s &&
+                         magnitude_error < cfg_.alignment_accel_tolerance_m_s2;
+  if (!candidate)
+  {
+    latest_.weak_since_us = 0;
+  }
+  else if (latest_.weak_since_us < imu.disarmed_since_us ||
+           (imu.accel_frd_m_s2 - latest_.weak_reference).norm() > cfg_.alignment_accel_scatter_m_s2)
+  {
+    latest_.weak_since_us = imu.stamp_us;
+    latest_.weak_reference = imu.accel_frd_m_s2;
+  }
+  const bool weak = candidate && latest_.weak_since_us > 0 &&
+                    imu.stamp_us - latest_.weak_since_us >= cfg_.tilt_conflict_us;
+  if (dynamic || (conflict && !weak))
+  {
+    ++latest_.tilt_motion_skips;
     latest_.still_since_us = 0;
     return;
   }
@@ -281,7 +333,7 @@ void AuvEskf::updateTilt(const ImuSample &imu)
   {
     latest_.still_since_us = imu.stamp_us;
   }
-  if (imu.stamp_us - latest_.still_since_us < cfg_.tilt_still_us ||
+  if ((!weak && imu.stamp_us - latest_.still_since_us < cfg_.tilt_still_us) ||
       (latest_.tilt_us > 0 && imu.stamp_us - latest_.tilt_us < cfg_.tilt_interval_us))
   {
     return;
@@ -289,26 +341,39 @@ void AuvEskf::updateTilt(const ImuSample &imu)
   // 直接使用原始比力，核心观测模型中已包含加计零偏。重力无法提供绝对航向。
   latest_.tilt_us = imu.stamp_us;
   const double seconds = double(imu.stamp_us - epoch_us_) * 1e-6;
-  latest_.filter.updateAccelTilt(seconds, imu.accel_frd_m_s2, cfg_.tilt_variance_m2_s4);
+  // 弱纠偏的观测方差放大到四倍，降低单次观测的权重。恢复正常门限并通过
+  // 一次普通观测才清除降级标志。仅有时间流逝或 NIS 拒收都不能清除告警。
+  const double variance = cfg_.tilt_variance_m2_s4 * (weak ? 4.0 : 1.0);
+  if (latest_.filter.updateAccelTilt(seconds, imu.accel_frd_m_s2, variance))
+  {
+    if (weak)
+    {
+      ++latest_.tilt_weak_updates;
+    }
+    else
+    {
+      latest_.tilt_degraded = false;
+    }
+  }
 }
 
 void AuvEskf::applyAt(Time stamp, const Measurements &z, const ImuSample &imu)
 {
   const double seconds = double(stamp - epoch_us_) * 1e-6;
   // 同一时刻固定先深度、后速度。压力杆臂在核心的预测深度和 H 中处理且只处理一次。
-  if (z.depth)
-  {
-    applyDepth(*z.depth);
-  }
-  if (!z.dvl)
-  {
-    return;
-  }
-  if (!z.dvl->bottom_lock)
+  // 同时收到明确失锁时，立即撤销上次速度的有效性，避免这一帧水压仍然拉动姿态。
+  if (z.dvl && !z.dvl->bottom_lock)
   {
     latest_.locked_frames = 0;
     latest_.dvl_us = 0;
     latest_.last_lock_us = 0;
+  }
+  if (z.depth)
+  {
+    applyDepth(*z.depth);
+  }
+  if (!z.dvl || !z.dvl->bottom_lock)
+  {
     return;
   }
   if (!recent(latest_.last_lock_us, stamp, cfg_.dvl_timeout_us))
@@ -391,6 +456,36 @@ Check AuvEskf::enqueue(Time t, const DepthSample *depth, const DvlSample *dvl)
     return Check::Ok;
   }
 
+  return replayFrom(t);
+}
+
+Check AuvEskf::revokeDisarmedFrom(Time stamp_us)
+{
+  if (!aligned() || !cfg_.tilt_enabled || stamp_us <= epoch_us_ || stamp_us > latest_.stamp_us)
+  {
+    return Check::Ok;
+  }
+  // 只回溯仍在缓存中的本段数据。早于下一次独立上锁段的旧报告不能撤回新段。
+  // 即使当时未达到弱校正条件，也要清掉旧许可，避免迟到压力重放时重新用上它。
+  Time first = 0;
+  for (auto &frame : history_)
+  {
+    auto &step = frame.imu;
+    if (step.stamp_us >= stamp_us && step.disarmed_since_us > 0 &&
+        step.disarmed_since_us <= stamp_us)
+    {
+      step.disarmed_since_us = 0;
+      if (first == 0)
+      {
+        first = step.stamp_us;
+      }
+    }
+  }
+  return first > 0 ? replayFrom(first) : Check::Ok;
+}
+
+Check AuvEskf::replayFrom(Time t)
+{
   // 迟到样本必须重放之后的所有观测。每个快照保存滤波内部时基、协方差和锁底计数。
   // 从严格早于 t 的快照恢复，才能处理同戳第二种观测和恰在 IMU 边界的观测。
   const auto first =
@@ -441,6 +536,9 @@ Estimate AuvEskf::estimate(Time now_us) const
   out.last_dvl_us = latest_.dvl_us;
   out.resets = resets_;
   out.replayed_steps = replayed_;
+  out.tilt_motion_skips = latest_.tilt_motion_skips;
+  out.tilt_degraded = latest_.tilt_degraded;
+  out.tilt_weak_updates = latest_.tilt_weak_updates;
   out.diagnostics = latest_.filter.diag();
   out.attitude_valid = aligned() && recent(out.stamp_us, now_us, cfg_.imu_timeout_us);
   if (!out.attitude_valid)

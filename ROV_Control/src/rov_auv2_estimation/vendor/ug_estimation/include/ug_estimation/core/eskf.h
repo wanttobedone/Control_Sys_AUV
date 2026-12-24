@@ -33,7 +33,8 @@ class Eskf {
   }
 
   // 测量更新，返回是否被接受 (false = NIS 拒绝)
-  bool updateDepth(Scalar t, Scalar depth_m, Scalar R);
+  // AUV2 本地扩展。缺少有效对底速度时限制校正分量，仍用完整状态预测测点深度。
+  bool updateDepth(Scalar t, Scalar depth_m, Scalar R, bool vertical_only = false);
   // accel 找平：低加速度段用重力方向约束 roll/pitch（yaw 不可观）。
   // R_tilt 为每轴比力测量方差 (m/s^2)^2，需含残余线加速度的保守膨胀。
   // 调用方负责运动门控（|‖a‖-g|<ε_a 且 |gyro|<ε_ω）。

@@ -286,7 +286,8 @@ bool Px4SampleAdapter::airValid(Time now_us) const
 
 void Px4SampleAdapter::resetPressure()
 {
-  water_stamp_us_ = 0;
+  // 总线或选源恢复后仍要拒绝先前在途的旧帧。同一会话的外压源时刻只前进。
+  // 真正的时钟重置由 EstimationSession::clearHistory() 重建适配器。
   water_instance_ = -1;
   errors_ = 0;
 }

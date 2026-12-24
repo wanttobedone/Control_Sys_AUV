@@ -138,6 +138,7 @@ Recording readRecording(const SessionConfig &cfg, const std::string &path)
     }
     if (result.first_alignment_us)
     {
+      result.lock_lost |= !session.locked(now);
       const bool lost_attitude = !state.attitude_valid || state.resets != resets_at_alignment;
       const bool lost_depth = cfg.adapter.water_id && depth_seen && !state.depth_valid;
       const bool lost_velocity = cfg.dvl_enabled && velocity_seen && !state.velocity_valid;
@@ -152,7 +153,7 @@ Recording readRecording(const SessionConfig &cfg, const std::string &path)
   result.received_us = now;
   result.continuity_lost |= session.counts().imu_interruptions_after_alignment != 0;
   // 外压 ID 为 0 时仍可回放早期的纯 IMU 包。指定了外压源就必须验证末帧深度。
-  result.passed = !result.continuity_lost && session.locked(now) &&
+  result.passed = !result.continuity_lost && !result.lock_lost && session.locked(now) &&
                   !session.counts().armed_reports && z.attitude_valid &&
                   (cfg.adapter.water_id == 0 || z.depth_valid) &&
                   (!cfg.dvl_enabled || z.velocity_valid);

@@ -22,7 +22,7 @@ geometry_msgs::msg::Vector3 vectorMessage(const Vec3 &x)
 }
 } // namespace
 
-// 单线程入口，仅在上锁台架上观察。只有估计状态发布者，没有飞控输入发布者。
+// 单线程只读估计。上锁静止对齐完成后跨解锁连续运行，始终没有飞控输入发布者。
 // 启动时解析固定参数，传感器回调只入站，定时发布则保证传感器停报后会撤销有效位。
 class EstimationNode final : public rclcpp::Node
 {
@@ -138,7 +138,9 @@ private:
     Report out;
     out.header.stamp = rclcpp::Time(z.stamp_us * 1000, RCL_ROS_TIME);
     out.header.frame_id = "auv2_local_frd";
+    out.report_us = now_us;
     out.sources_consistent = sources_ok_;
+    out.status_fresh = session_.statusFresh(now_us);
     out.disarmed_fresh = session_.locked(now_us);
     out.attitude_valid = z.attitude_valid;
     out.xy_valid = z.xy_valid;
@@ -212,6 +214,9 @@ private:
     out.depth_reset_count = z.diagnostics.depth_reset_count;
     out.tilt_accepted = z.diagnostics.accept_tilt;
     out.tilt_rejected = z.diagnostics.reject_tilt;
+    out.tilt_motion_skips = z.tilt_motion_skips;
+    out.tilt_degraded = z.tilt_degraded;
+    out.tilt_weak_updates = z.tilt_weak_updates;
     out.dvl_accepted = z.diagnostics.accept_dvl;
     out.dvl_rejected = z.diagnostics.reject_dvl;
     state_->publish(out);

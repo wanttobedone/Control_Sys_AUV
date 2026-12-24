@@ -213,6 +213,17 @@ TEST_F(Pressure, PressureDifferenceAndInstanceOrder)
   EXPECT_DOUBLE_EQ(a.surfacePa(), 101300.0);
 }
 
+TEST_F(Pressure, AirSelectionChangeCannotRenewOldPressure)
+{
+  selectAir();
+  const auto old = r;
+  ASSERT_TRUE(send().sample);
+  EXPECT_EQ(a.observeAir(42, 1005000, 1005000), Check::AirSelection);
+  EXPECT_EQ(a.observeAir(cfg.air_id, 1006000, 1006000), Check::Ok);
+  EXPECT_EQ(a.decodePressure(old, 1007000, .0025).check, Check::Late);
+  EXPECT_TRUE(send().sample);
+}
+
 TEST_F(Pressure, SixFieldsAndBusFault)
 {
   r.is_external.reset();
@@ -353,6 +364,23 @@ TEST(Session, MissingStatusNoStateAndClockReset)
   EXPECT_EQ(run.counts().armed_reports, 1u);
 }
 
+TEST(Session, ClockStartAndLossCountOnlyRealTransitions)
+{
+  EstimationSession s(loadConfig(AUV2_CONFIG));
+  for (int i = 0; i < 25; ++i)
+  {
+    EXPECT_FALSE(s.estimate(0).attitude_valid);
+  }
+  EXPECT_EQ(s.counts().clock_resets, 0u);
+  ASSERT_EQ(s.onStatus(100000, true, 100000), Check::Ok);
+  EXPECT_TRUE(s.locked(100000));
+  s.estimate(0);
+  s.estimate(0);
+  EXPECT_EQ(s.counts().clock_resets, 1u);
+  EXPECT_FALSE(s.locked(100000));
+  EXPECT_FALSE(s.estimate(110000).attitude_valid);
+}
+
 TEST(Session, UnconfiguredPressureRemainsObservable)
 {
   auto cfg = loadConfig(AUV2_CONFIG);
@@ -379,7 +407,7 @@ TEST(Session, UnconfiguredPressureRemainsObservable)
   EXPECT_EQ(d.packets, 0u);
 }
 
-TEST(Session, StaleArmedAndSourceResetCannotResumeOldData)
+TEST(Session, StaleArmedDoesNotEraseAlignedStateAndSourceResetStillInvalidates)
 {
   auto cfg = loadConfig(AUV2_CONFIG);
   cfg.estimator.alignment_samples = 2;
@@ -391,9 +419,14 @@ TEST(Session, StaleArmedAndSourceResetCannotResumeOldData)
   EXPECT_TRUE(r.estimate(510000).attitude_valid);
   r.onStatus(490000, false, 511000);
   EXPECT_FALSE(r.locked(511000));
+  EXPECT_FALSE(r.statusFresh(511000));
   EXPECT_EQ(r.onStatus(500000, true, 512000), Check::Late);
   EXPECT_EQ(r.onStatus(520000, true, 520000), Check::Ok);
-  EXPECT_FALSE(r.estimate(520000).attitude_valid);
+  EXPECT_TRUE(r.estimate(520000).attitude_valid);
+  EXPECT_EQ(r.estimate(520000).resets, 0u);
+  // IMU 仍须逐步连续覆盖，与是否收到状态无关。
+  r.onImu(stationary(515000), 520000);
+  r.onImu(stationary(520000), 520000);
   r.onImu(stationary(525000), 525000);
   r.onImu(stationary(530000), 530000);
   EXPECT_TRUE(r.estimate(530000).attitude_valid);
@@ -401,6 +434,233 @@ TEST(Session, StaleArmedAndSourceResetCannotResumeOldData)
   EXPECT_FALSE(r.estimate(535000).attitude_valid);
   r.invalidateSource();
   EXPECT_FALSE(r.locked(535000));
+}
+
+TEST(Session, TiltRecoveryRequiresContinuousDisarmedQuietTime)
+{
+  // 两类输入用相同的出厂门限。0.2 s 内人为多积了 2°，或真实水平加速
+  // 0.343 m/s²。二者在静止姿态附近给出近乎相同的比力方向差。
+  enum class Case { Rest, Armed, Unknown, Interrupted, Jolt, Acceleration, LargeError, Bias };
+  for (const auto mode : {Case::Rest, Case::Armed, Case::Unknown, Case::Interrupted,
+                          Case::Jolt, Case::Acceleration, Case::LargeError, Case::Bias})
+  {
+    auto cfg = loadConfig(AUV2_CONFIG);
+    cfg.estimator.alignment_samples = 10;
+    cfg.estimator.alignment_duration_us = 0;
+    EstimationSession s(cfg);
+    for (int i = 0; i <= 2050; ++i)
+    {
+      const Time t = 1000000 + Time(i) * 5000;
+      const bool accel = mode == Case::Acceleration;
+      if (i == 0 || (mode != Case::Unknown && (i % 40 == 0 || i == 10)))
+      {
+        const bool locked = i < 10 || (mode != Case::Armed && !accel &&
+                                       !(mode == Case::Interrupted && i == 600));
+        ASSERT_EQ(s.onStatus(t, locked, t), Check::Ok);
+      }
+      auto sample = stationary(t);
+      if (mode == Case::Bias)
+      {
+        // 对齐学得 0.029 rad/s，随后交替加减 0.002 rad/s。原始值会反复
+        // 越过 0.03，但去偏后角速率始终很小，不应打断静止纠偏计时。
+        sample.gyro_frd_rad_s.x() = .029 + (i < 10 ? 0. : (i % 2 ? .002 : -.002));
+      }
+      if (i >= 10 && i < 50 && !accel)
+      {
+        const double deg = mode == Case::LargeError ? 5. : 2.;
+        sample.gyro_frd_rad_s.y() = deg * std::acos(-1.) / (180. * .2);
+      }
+      if (i >= 50 && accel)
+      {
+        sample.accel_frd_m_s2.x() = .343;
+      }
+      if (i == 610 && mode == Case::Jolt)
+      {
+        sample.accel_frd_m_s2.z() += .2;
+      }
+      s.onImu(sample, t);
+      if (i < 10)
+      {
+        continue;
+      }
+      const auto z = s.estimate(t);
+      ASSERT_TRUE(z.attitude_valid);
+      ASSERT_EQ(z.resets, 0u);
+      if (i < 650 || ((mode == Case::Interrupted || mode == Case::Jolt) && i < 1200))
+      {
+        ASSERT_EQ(z.tilt_weak_updates, 0u);
+      }
+      if (i == 2050)
+      {
+        const bool recover = mode == Case::Rest || mode == Case::Interrupted ||
+                             mode == Case::Jolt || mode == Case::Bias;
+        const auto angle = z.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()) *
+                           180. / std::acos(-1.);
+        EXPECT_EQ(z.tilt_weak_updates > 0, recover);
+        EXPECT_EQ(z.tilt_degraded, !recover);
+        const double expected = recover || accel ? 0. : (mode == Case::LargeError ? 5. : 2.);
+        EXPECT_NEAR(angle, expected, .10);
+        std::cout << "tilt," << static_cast<int>(mode) << ',' << angle << ','
+                  << z.tilt_weak_updates << ',' << z.tilt_degraded << '\n';
+      }
+    }
+  }
+}
+
+TEST(Session, DelayedStatusDistinguishesAlignmentFromNormalArming)
+{
+  for (const Time armed : {1010000, 1016000})
+  {
+    SessionConfig cfg;
+    cfg.estimator.alignment_samples = 4;
+    EstimationSession s(cfg);
+    s.onStatus(999000, true, 999000);
+    for (Time t = 1000000; t <= 1015000; t += 5000)
+    {
+      s.onImu(stationary(t), t);
+    }
+    ASSERT_TRUE(s.estimate(1015000).attitude_valid);
+    s.onStatus(armed, false, 1017000);
+    EXPECT_EQ(s.estimate(1017000).attitude_valid, armed > 1015000);
+  }
+}
+
+TEST(Session, LateArmedRevokesOnlyRecentWeakCorrection)
+{
+  // 在积分产生 2° 误差后持续静止。4.25 s 处满 3 s，解锁报告的采样
+  // 时刻略早于这次弱纠偏。两路会话仅改变该报告比 IMU 晚到 60 ms 这一点。
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 10;
+  cfg.estimator.alignment_duration_us = 0;
+  for (const bool known : {true, false})
+  {
+    EstimationSession ordered(cfg), delayed(cfg);
+    constexpr Time stamp = 4240000;
+    for (int i = 0; i <= 675; ++i)
+    {
+      const Time now = 1000000 + Time(i) * 5000;
+      if (now < stamp && i % 40 == 0)
+      {
+        ordered.onStatus(now, true, now);
+        delayed.onStatus(now, true, now);
+      }
+      if (now == stamp)
+      {
+        ordered.onStatus(stamp, false, now, known);
+      }
+      if (now == stamp + 60000)
+      {
+        ASSERT_GT(delayed.estimate(now).tilt_weak_updates, 0u);
+        delayed.onStatus(stamp, false, now, known);
+      }
+      auto sample = stationary(now);
+      if (i >= 10 && i < 50)
+      {
+        sample.gyro_frd_rad_s.y() = 2. * std::acos(-1.) / (180. * .2);
+      }
+      ordered.onImu(sample, now);
+      delayed.onImu(sample, now);
+      if (i == 670)
+      {
+        // 再重放一次压力，撤回的权限不能复活。
+        for (auto *session : {&ordered, &delayed})
+        {
+          session->onAir(cfg.adapter.air_id, now, now);
+          const RawBaro r{1, stamp, stamp - 500, cfg.adapter.water_id, true, 101300., 20., 0};
+          EXPECT_EQ(session->onPressure(r, now), Check::Ok);
+        }
+      }
+    }
+    const auto a = ordered.estimate(4375000);
+    const auto b = delayed.estimate(4375000);
+    EXPECT_TRUE(a.attitude_valid && b.attitude_valid);
+    EXPECT_EQ(b.resets, 0u);
+    EXPECT_TRUE(b.tilt_degraded);
+    EXPECT_EQ(b.tilt_weak_updates, 0u);
+    EXPECT_EQ(a.tilt_motion_skips, b.tilt_motion_skips);
+    EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-10);
+  }
+}
+
+TEST(Session, LatePressureDoesNotReplaceNewerRawReading)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  EstimationSession s(cfg);
+  s.onStatus(1000000, true, 1000000);
+  s.onAir(cfg.adapter.air_id, 1000000, 1000000);
+  const RawBaro newer{1, 1010000, 1009500, cfg.adapter.water_id, true, 101300., 20., 2};
+  const RawBaro older{1, 1005000, 1004500, cfg.adapter.water_id, true, 101200., 20., 1};
+  s.onPressure(newer, 1010000);
+  EXPECT_EQ(s.onPressure(older, 1015000), Check::Late);
+  const auto &p = s.pressureSources()[1];
+  EXPECT_EQ(p.packets, 2u);
+  EXPECT_EQ(p.last.sample_us, newer.sample_us);
+  EXPECT_EQ(p.received_us, 1010000);
+  EXPECT_EQ(p.last.error_count, newer.error_count);
+  EXPECT_FALSE(p.counter_reset);
+}
+
+TEST(Session, ArmedAndUnknownPreserveAlignedSensorsButNeverInitialize)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 4;
+  cfg.estimator.alignment_duration_us = 0;
+  cfg.status_timeout_us = 50000;
+  cfg.dvl_enabled = true;
+  EstimationSession s(cfg);
+  s.onStatus(1000000, false, 1000000);
+  for (Time t = 1000000; t < 1050000; t += 5000)
+  {
+    EXPECT_EQ(s.onImu(stationary(t), t), Check::Waiting);
+  }
+  EXPECT_FALSE(s.estimate(1045000).attitude_valid);
+  // 静止对齐后先模拟解锁，随后让状态过期，再恢复上锁。期间同一批传感器不断流。
+  s.onStatus(1050000, true, 1050000);
+  for (Time t = 1050000; t <= 1250000; t += 5000)
+  {
+    if (t == 1075000)
+    {
+      ASSERT_TRUE(s.estimate(t).attitude_valid);
+      s.onStatus(t, false, t);
+    }
+    if (t == 1240000)
+    {
+      s.onStatus(t, true, t);
+    }
+    s.onImu(stationary(t), t);
+    if (t >= 1080000 && t % 20000 == 0)
+    {
+      EXPECT_EQ(s.onAir(cfg.adapter.air_id, t, t), Check::Ok);
+      const RawBaro baro{1, t, t - 500, cfg.adapter.water_id, true, 101300., 20., 0};
+      EXPECT_EQ(s.onPressure(baro, t), Check::Ok);
+      EXPECT_EQ(s.onDvl(t, true, Vec3::Zero(), .01 * Mat3::Identity(), t), Check::Ok);
+    }
+    if (t >= 1075000)
+    {
+      const auto z = s.estimate(t);
+      EXPECT_TRUE(z.attitude_valid);
+      EXPECT_EQ(s.locked(t), t >= 1240000);
+      EXPECT_EQ(s.statusFresh(t), t <= 1125000 || t >= 1240000);
+      EXPECT_EQ(z.resets, 0u);
+      if (t >= 1140000)
+      {
+        EXPECT_TRUE(z.depth_valid);
+        EXPECT_TRUE(z.velocity_valid);
+      }
+    }
+  }
+  s.onStatus(1251000, false, 1251000, false);
+  EXPECT_FALSE(s.statusFresh(1251000));
+  EXPECT_TRUE(s.estimate(1251000).attitude_valid);
+  // 整段 IMU 超时后即使继续送入静止样本，也不能在解锁中重学零偏。
+  s.onStatus(1500000, false, 1500000);
+  for (Time t = 1500000; t <= 1540000; t += 5000)
+  {
+    s.onImu(stationary(t), t);
+  }
+  EXPECT_FALSE(s.estimate(1540000).attitude_valid);
+  EXPECT_EQ(s.estimate(1540000).resets, 1u);
+  EXPECT_EQ(s.counts().imu_interruptions_after_alignment, 1u);
 }
 
 TEST(Session, StaleBurstCountsOnceAndRequiresRealignment)
@@ -513,8 +773,8 @@ TEST(Session, RecoveryRequiresFreshSourceTime)
   EXPECT_TRUE(s.imuDegraded());
   EXPECT_EQ(s.estimate(3025000).resets, 0u);
   s.onStatus(3026000, false, 3026000);
-  EXPECT_FALSE(s.imuDegraded());
-  EXPECT_FALSE(s.estimate(3026000).attitude_valid);
+  EXPECT_TRUE(s.imuDegraded());
+  EXPECT_TRUE(s.estimate(3026000).attitude_valid);
 
   // 缺口后第一帧的源时刻相差 2 s 整时允许再次近似，早 1 μs 则仍在恢复期。
   for (const Time delta : {-1, 0})

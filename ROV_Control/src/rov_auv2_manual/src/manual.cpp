@@ -39,7 +39,7 @@ double axis(int value)
 }
 } // namespace
 
-std::optional<Input> decode(std::string_view line, std::uint64_t sequence)
+std::optional<Input> decode(std::string_view line, std::uint64_t sequence, Protocol protocol)
 {
   if (line.empty() || line.size() > 128 ||
       !std::all_of(line.begin(), line.end(), [](char c) { return c >= ' ' && c <= '~'; }))
@@ -49,7 +49,9 @@ std::optional<Input> decode(std::string_view line, std::uint64_t sequence)
   std::istringstream fields{std::string(line)};
   std::string tag, index, source, action, token;
   std::uint64_t received = 0;
-  if (!(fields >> tag >> index >> source >> action) || tag != "AUV2/1" ||
+  const bool execute = protocol == Protocol::Operator;
+  if (!(fields >> tag >> index >> source >> action) || tag != (execute ? "AUV2/2" : "AUV2/1") ||
+      (execute && source != "pad") ||
       !decimal(index, received) || received != sequence || (source != "pad" && source != "sim"))
   {
     return std::nullopt;
@@ -114,10 +116,11 @@ std::string_view name(State state)
   return "invalid";
 }
 
-std::string encode(std::uint64_t sequence, const Preview &preview)
+std::string encode(std::uint64_t sequence, const Preview &preview, Protocol protocol)
 {
   std::ostringstream output;
-  output << "ECHO/1 " << sequence << ' ' << name(preview.state);
+  output << (protocol == Protocol::Operator ? "ECHO/2 " : "ECHO/1 ") << sequence << ' '
+         << name(preview.state);
   for (const int value : preview.values)
   {
     output << ' ' << value;

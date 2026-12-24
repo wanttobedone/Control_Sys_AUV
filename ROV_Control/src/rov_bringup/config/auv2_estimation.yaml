@@ -1,5 +1,6 @@
 # 台架起点。以下噪声、限值及安装偏移是离线初值，未做八桨实艇辨识。
-# 只读上锁测试，不输出控制命令。配置在启动时读取，修改后需重启节点。
+# 上锁静止完成初始对齐后，解锁仍持续估计。始终只读，不输出控制命令。
+# 配置在启动时读取，修改后需重启节点。
 frame: FRD
 clock: synchronized_us
 gravity_m_s2: 9.81
@@ -32,6 +33,10 @@ tilt:
   interval_us: 50000
   gyro_limit_rad_s: 0.05
   accel_tolerance_m_s2: 0.50
+  # 比力模长接近 g 时仍可能正在平移。此处比较扣除零偏后的横向分量。
+  transverse_limit_m_s2: 0.30
+  # 持续冲突告警。仅持续上锁且读数稳定达到这个时长后，尝试低权重倾角修正。
+  conflict_us: 3000000
   variance_m2_s4: 0.25
   nis_gate: 11.345
 noise:

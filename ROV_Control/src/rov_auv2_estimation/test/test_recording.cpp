@@ -88,7 +88,7 @@ protected:
       const bool moving = t >= 0 && t < 2;
       const double speed = moving ? 0.05 * frequency * std::sin(frequency * t) : 0;
       const double accel = moving ? 0.05 * frequency * frequency * std::cos(frequency * t) : 0;
-      if (k % 100 == 0)
+      if (k % 100 == 0 && !(omit_status_ && k >= 1200 && k <= 1600))
       {
         io::Status status;
         status.timestamp = sample;
@@ -153,10 +153,24 @@ protected:
   }
 
   SessionConfig cfg_;
+  bool omit_status_ = false;
   double late_depth_step_m_ = 0;
   std::string path_;
   fs::path owned_;
 };
+
+TEST_F(RecordTest, StatusLossOnlyFailsBenchEvidence)
+{
+  omit_status_ = true;
+  writeBag();
+  const auto r = readRecording(cfg_, path_);
+  EXPECT_TRUE(r.lock_lost);
+  EXPECT_TRUE(r.session.locked(r.received_us));
+  EXPECT_TRUE(r.end.attitude_valid);
+  EXPECT_TRUE(r.end.depth_valid);
+  EXPECT_FALSE(r.continuity_lost);
+  EXPECT_FALSE(r.passed);
+}
 
 TEST_F(RecordTest, KnownDepthAndDvl)
 {

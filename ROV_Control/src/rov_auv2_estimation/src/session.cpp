@@ -56,14 +56,38 @@ void EstimationSession::clearHistory(bool reset_filter)
 void EstimationSession::invalidateSource()
 {
   clearHistory();
+  disarmed_since_us_ = 0;
   status_us_ = 0;
   disarmed_ = false;
+  status_known_ = false;
+}
+
+bool EstimationSession::statusFresh(Time now) const
+{
+  return status_known_ && status_us_ > 0 && now > 0 && now - status_us_ <= cfg_.status_timeout_us &&
+         status_us_ - now <= cfg_.adapter.max_clock_lead_us;
 }
 
 bool EstimationSession::locked(Time now) const
 {
-  return disarmed_ && status_us_ > 0 && now > 0 && now - status_us_ <= cfg_.status_timeout_us &&
-         status_us_ - now <= cfg_.adapter.max_clock_lead_us;
+  return disarmed_ && statusFresh(now);
+}
+
+bool EstimationSession::acceptSensors(Time now) const
+{
+  // 只在未对齐时要求有新鲜的上锁状态。不能用 ever_aligned_，
+  // 否则严重断流清空滤波器后，可能在推进器仍运转时重新学到错误的零偏。
+  return estimator_.aligned() || locked(now);
+}
+
+void EstimationSession::loseLock()
+{
+  disarmed_since_us_ = 0;
+  if (disarmed_ && !estimator_.aligned() && !imu_interrupted_)
+  {
+    clearHistory(); // 尚在静止采样，仅废弃这个不完整的初始化窗口。
+  }
+  disarmed_ = false;
 }
 
 bool EstimationSession::imuDegraded() const
@@ -104,11 +128,15 @@ Check EstimationSession::interruptImu(Check cause, Time now, bool reset_filter)
 void EstimationSession::observeTime(Time now)
 {
   // 由接收时钟判断整段时间回退。仅消息源乱序走各自的迟到处理。
-  if (now <= 0 || (last_receive_us_ > 0 && now < last_receive_us_))
+  // 仿真 /clock 第一帧到达前 now 为 0，尚无时间线可重置。已有时间突然回零时
+  // 作废一次，在新时钟出现前不按发布定时器的频率重复累计重置次数。
+  if (last_receive_us_ > 0 && now < last_receive_us_)
   {
     clearHistory();
+    disarmed_since_us_ = 0;
     status_us_ = 0;
     disarmed_ = false;
+    status_known_ = false;
     ++counts_.clock_resets;
   }
   else if (last_imu_us_ > 0 && now - last_imu_us_ > cfg_.estimator.imu_timeout_us)
@@ -120,36 +148,42 @@ void EstimationSession::observeTime(Time now)
   }
   else if (disarmed_ && !locked(now))
   {
-    // 若之前的定时回调已因断流重置，仍清空这期间收到的压力等缓存。
-    // 同一段断流只重置一次，积压的过期 IMU 也不能再算一次新故障。
-    const bool interrupted = imu_interrupted_;
-    clearHistory(!interrupted);
-    imu_interrupted_ = interrupted;
-    disarmed_ = false;
+    loseLock();
   }
   last_receive_us_ = now;
 }
 
-Check EstimationSession::onStatus(Time stamp, bool disarmed, Time now)
+Check EstimationSession::onStatus(Time stamp, bool disarmed, Time now, bool known)
 {
   observeTime(now);
   ++counts_.status_packets;
   const bool fresh = stamp > 0 && now > 0 && now - stamp <= cfg_.status_timeout_us &&
                      stamp - now <= cfg_.adapter.max_clock_lead_us;
-  // 一旦见到非上锁报告就作废当前会话，即使该报告迟到或同戳。只有更新的上锁报告才能恢复。
-  if (!disarmed)
+  // 非上锁和未知报告仍使上锁台架验收失败。撤回迟到状态覆盖的弱纠偏，
+  // 但不把过期状态标成新鲜的“已解锁”。
+  if (!disarmed || !known)
   {
     ++counts_.armed_reports;
+    // 状态和 IMU 经不同通道到达。如果迟来的消息说明对齐窗口内已经解锁，
+    // 这个窗口学到的零偏不可信。正常的对齐后解锁不会进入此分支。
+    if (estimator_.usedForAlignment(stamp))
+    {
+      clearHistory();
+      disarmed_ = false;
+    }
+    else if (estimator_.revokeDisarmedFrom(stamp) == Check::Invalid)
+    {
+      // 仅数值重放失败走重置路径。正常状态切换保持滤波连续。
+      interruptImu(Check::Invalid, now, false);
+    }
+    loseLock();
+    status_known_ = false;
     if (fresh && stamp > status_us_)
     {
       status_us_ = stamp;
+      status_known_ = known;
     }
-    if (disarmed_)
-    {
-      clearHistory();
-    }
-    disarmed_ = false;
-    return Check::Invalid;
+    return status_known_ ? Check::Ok : Check::Invalid;
   }
   if (!fresh)
   {
@@ -159,7 +193,13 @@ Check EstimationSession::onStatus(Time stamp, bool disarmed, Time now)
   {
     return Check::Late;
   }
+  if (!locked(now))
+  {
+    // 首次确认时从收到报告起计，迟到一帧不能凭空补足之前的上锁时间。
+    disarmed_since_us_ = std::max(now, stamp);
+  }
   status_us_ = stamp;
+  status_known_ = true;
   disarmed_ = true;
   return Check::Ok;
 }
@@ -172,7 +212,7 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
   {
     ++counts_.unequal_intervals;
   }
-  if (!locked(now))
+  if (!acceptSensors(now))
   {
     ++counts_.imu_without_lock;
     return imu_check_ = Check::Waiting;
@@ -203,8 +243,12 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
     noteShortGap(imu.stamp_us, batch.missing_us);
   }
   imu_check_ = batch.check;
-  for (const auto &step : batch.samples)
+  for (auto step : batch.samples)
   {
+    if (locked(now) && !imuDegraded() && step.stamp_us >= disarmed_since_us_)
+    {
+      step.disarmed_since_us = disarmed_since_us_;
+    }
     ++counts_.imu_steps;
     imu_check_ = estimator_.onImu(step);
     if (imu_check_ == Check::Gap || imu_check_ == Check::Invalid)
@@ -221,7 +265,7 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
 Check EstimationSession::onAir(std::uint32_t device_id, Time sample, Time now)
 {
   observeTime(now);
-  if (!locked(now))
+  if (!acceptSensors(now))
   {
     return Check::Waiting;
   }
@@ -242,7 +286,7 @@ Check EstimationSession::onPressure(const RawBaro &raw, Time now)
 {
   observeTime(now);
   ++counts_.pressure_packets;
-  if (!locked(now))
+  if (!acceptSensors(now))
   {
     return pressure_check_ = Check::Waiting;
   }
@@ -251,14 +295,19 @@ Check EstimationSession::onPressure(const RawBaro &raw, Time now)
   if (raw.instance >= 0 && raw.instance < 2)
   {
     auto &d = pressure_sources_[raw.instance];
-    const bool same = d.packets > 0 && d.last.device_id == raw.device_id;
-    const auto previous = d.last.error_count;
     ++d.packets;
-    d.received_us = now;
-    d.error_increase = same && raw.error_count > previous ? raw.error_count - previous : 0;
-    d.counter_reset = same && raw.error_count < previous;
-    d.check = result.check;
-    d.last = raw;
+    // 迟到帧仍在本次压力检查和拒收统计中可见。不可用它覆盖已显示的较新数据，
+    // 也不能用它的到达时间刷新原读数，或误报错误计数器回退。
+    if (result.check != Check::Late)
+    {
+      const bool same = d.packets > 1 && d.last.device_id == raw.device_id;
+      const auto previous = d.last.error_count;
+      d.received_us = now;
+      d.error_increase = same && raw.error_count > previous ? raw.error_count - previous : 0;
+      d.counter_reset = same && raw.error_count < previous;
+      d.check = result.check;
+      d.last = raw;
+    }
   }
   if (result.check == Check::OtherDevice)
   {
@@ -295,7 +344,7 @@ Check EstimationSession::onDvl(Time stamp, bool lock, const Vec3 &velocity, cons
   {
     return dvl_check_ = Check::Unconfigured;
   }
-  if (!locked(now))
+  if (!acceptSensors(now))
   {
     return dvl_check_ = Check::Waiting;
   }
@@ -320,11 +369,10 @@ Check EstimationSession::onDvl(Time stamp, bool lock, const Vec3 &velocity, cons
 Estimate EstimationSession::estimate(Time now)
 {
   observeTime(now);
-  const bool authorized = locked(now);
   // 刚通过适配器时效检查的 IMU 允许比接收时钟略快（本艇上限 2 ms）。
   // 用不早于该帧的时刻查询估计，避免同一帧在输出时被误判为来自未来。
   // 不修改源时刻或接收时钟。上锁、空气源检查和断流判定仍使用实际接收时刻。
-  Estimate out = estimator_.estimate(authorized ? std::max(now, last_imu_us_) : 0);
+  Estimate out = estimator_.estimate(std::max(now, last_imu_us_));
   if (!adapter_.airValid(now) || out.last_depth_us <= water_fault_us_)
   {
     out.depth_valid = false;

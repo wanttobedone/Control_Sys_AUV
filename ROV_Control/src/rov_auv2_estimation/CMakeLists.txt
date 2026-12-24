@@ -22,7 +22,7 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
   file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test_results/${PROJECT_NAME}")
-  foreach(test_name sample_adapter auv_eskf)
+  foreach(test_name sample_adapter auv_eskf motion)
     add_executable(test_${test_name} test/test_${test_name}.cpp)
     target_link_libraries(test_${test_name} PRIVATE auv2_config GTest::gtest_main)
     target_compile_definitions(test_${test_name} PRIVATE

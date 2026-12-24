@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rov_auv2_output</name>
+  <version>0.1.0</version>
+  <description>AUV2 independent open-loop output gate and opt-in PX4 adapter.</description>
+  <maintainer email="maintainer@example.invalid">ROV_Control maintainer</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rov_auv2_manual</depend>
+  <depend>rclcpp</depend>
+  <depend>px4_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>openssl</depend>
+  <test_depend>libgtest-dev</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>python3</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

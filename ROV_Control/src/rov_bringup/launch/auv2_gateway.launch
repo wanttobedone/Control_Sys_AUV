@@ -1,0 +1,25 @@
+<launch>
+  <!-- 独立读数，不占用 TELEM2，不启动另一个 Agent，也没有飞控发布者。 -->
+  <arg name="bind" default="127.0.0.1"/>
+  <arg name="peer" default="127.0.0.1"/>
+  <arg name="port" default="8810"/>
+  <arg name="vehicle_id" default="auv2-lab"/>
+  <arg name="origin" default="live"/>
+  <arg name="use_sim_time" default="false"/>
+  <!-- 只随艇况启动回显。真实执行程序没有通往这里的开关。 -->
+  <arg name="echo" default="false"/>
+  <arg name="echo_port" default="17882"/>
+  <!-- colcon 的纯 CMake 包将可执行文件装到 bin，由工作区 setup.bash 加入 PATH。 -->
+  <arg name="echo_program" default="auv2_manual_echo"/>
+  <executable if="$(var echo)" name="manual_echo" output="screen"
+    cmd="$(var echo_program) --bind $(var bind) --peer $(var peer) --port $(var echo_port)"/>
+  <set_env name="FASTDDS_BUILTIN_TRANSPORTS" value="SHM"/>
+  <node pkg="rov_auv2_gateway" exec="auv2_bridge_node" name="telemetry" namespace="auv2" output="screen">
+    <param name="bind" value="$(var bind)" type="str"/>
+    <param name="peer" value="$(var peer)" type="str"/>
+    <param name="port" value="$(var port)" type="int"/>
+    <param name="vehicle_id" value="$(var vehicle_id)" type="str"/>
+    <param name="origin" value="$(var origin)" type="str"/>
+    <param name="use_sim_time" value="$(var use_sim_time)" type="bool"/>
+  </node>
+</launch>

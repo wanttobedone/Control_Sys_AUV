@@ -131,7 +131,7 @@ void Eskf::predictImu(double t, const Vec3& gyro_FRD, const Vec3& accel_FRD) {
   diag_.dt_last = dt;
 }
 
-bool Eskf::updateDepth(Scalar t, Scalar depth_m, Scalar R) {
+bool Eskf::updateDepth(Scalar t, Scalar depth_m, Scalar R, bool vertical_only) {
   if (!initialized_) return false;
   (void)t;  // 深度测量时间戳由 caller 用于诊断；预测协方差已由 predict 推到当前
 
@@ -175,7 +175,18 @@ bool Eskf::updateDepth(Scalar t, Scalar depth_m, Scalar R) {
   }
 
   // Kalman gain K = P H^T / S (15x1)
-  const Eigen::Matrix<Scalar, 15, 1> K = (P_ * H.transpose()) / S;
+  Vec15 K = (P_ * H.transpose()) / S;
+  if (vertical_only)
+  {
+    // AUV2 没有可用对底速度时，水平加速会在深度与俯仰误差之间形成互协方差。
+    // 只让水压校正向下的位置和速度。创新、杆臂、拒收及恢复判据沿用原模型。
+    // 下面的状态校正与 Joseph 协方差更新必须共用截取后的增益。
+    const Scalar position_gain = K(kIdxDeltaP + 2);
+    const Scalar speed_gain = K(kIdxDeltaV + 2);
+    K.setZero();
+    K(kIdxDeltaP + 2) = position_gain;
+    K(kIdxDeltaV + 2) = speed_gain;
+  }
 
   const Vec15 dx = K * y;
   const Mat15 IKH = Mat15::Identity() - K * H;

@@ -8,7 +8,7 @@
 
 | 部分 | 当前状态 |
 |---|---|
-| 八桨 AUV 2.0 | [§18 只读估计、回放与推力分配](#auv2-offline)已在 MEE 离线跑通。[上艇用的一条启动命令](#auv2-live)已用替身数据演练，Jetson 实机待跑。6C 经 TELEM2 向 Jetson 连续转发两路压力，外压约 20 Hz，空气选源保持机内。已知浸深与推进参数待核，PID 尚未实现 |
+| 八桨 AUV 2.0 | [估计与回放](#auv2-live)和[笔记本到艇端的开环软件](#auv2-wired)已在 MEE 联调。Jetson 已运行过旧版并回放实包，新版待同步。实网、手柄、浸深、输出波形及动力未验收。PID 留待后续 |
 | A：边界、直线路径、进度投影、五次时间轨迹、未来参考 | 已实现，21 个 C++ 单元测试通过 |
 | 固定水平 S 弯与 NMPC | 已在可见 Hippo Gazebo 用一次目标走完 0.40 m S 弯。默认直线，可选样条；两种起始深度、停止条件、实测误差与操作见[§17.8](#fixed-s-case) |
 | B：状态适配、轨迹预览、XML 启动 | 已实现；新增 14 个单元测试通过，已在 Hippo Gazebo 运行 |
@@ -2633,13 +2633,13 @@ ros2 service call /uuv00/nmpc/stop std_srvs/srv/Trigger '{}'
 
 <a id="auv2-offline"></a>
 
-## 18. 八桨 AUV 的离线估计、推力分配与手柄回显（2026-12-24）
+## 18. 八桨 AUV 的估计、分配、艇况与手柄开环（2026-12-24）
 
-这一批可以从实包读 IMU、做静止对齐、用合成压力和对底速度校验 ESKF，也可以单独输入期望力和力矩，查看 T1–T8 的推力及饱和残差。两个程序各自独立。没有 PID、解锁请求、逐桨命令发布或 PWM 输出。四桨的 USTROV、HippoFusion、HippoAllocator 和 NMPC 均沿用原入口。
+本节前半部分的离线程序可以从实包读 IMU、做静止对齐、用合成压力和对底速度校验 ESKF，也可以单独输入期望力和力矩，查看 T1–T8 的推力及饱和残差。两个程序各自独立。这两个程序都没有执行器输出。独立的开环软件见 [§18.6](#auv2-wired)。四桨的 USTROV、HippoFusion、HippoAllocator 和 NMPC 均沿用原入口。
 
 **代号（2026-12-23）。** 本仓的八桨代号由 `auv8` 统一改为 `auv2`，指第二代 AUV。包名、目录、话题、配置、CMake 开关和文档锚点一起改。此前归档的源码包、录包和 Jetson 上的 `auv8_runs` 目录保留旧名。
 
-**当前版本。** 已验证[艇端回显](#auv2-echo)和固定 101300 Pa 的外压换算，笔记本 URGC 和艇端的开发分工见[两条 TCP 链路](docs/PATH_TRACKING_DESIGN.md#auv2-urgc-plan)。后续由地面站显式发起[压力标定](docs/PATH_TRACKING_DESIGN.md#auv2-pressure-reference)。12 月 18 日归档的源码包仍采用当时的 20 帧临时零点，不包含以上变更。PID 留给首个自动闭环。
+**当前版本。** 已验证[艇端回显](#auv2-echo)和固定 101300 Pa 的外压换算，笔记本 URGC 和艇端的开发分工见[艇况、回显与执行链路](docs/PATH_TRACKING_DESIGN.md#auv2-urgc-plan)。后续由地面站显式发起[压力标定](docs/PATH_TRACKING_DESIGN.md#auv2-pressure-reference)。12 月 18 日归档的源码包仍采用当时的 20 帧临时零点，不包含以上变更。PID 留给首个自动闭环。
 
 ### 18.1 只跑数学库和分配算例
 
@@ -2720,7 +2720,7 @@ ros2 run rov_auv2_estimation auv2_replay "$out/static.yaml" "$out/static.mcap"
 
 ### 18.4 上艇运行：一条命令的只读估计
 
-[auv2_estimate.launch](src/rov_bringup/launch/auv2_estimate.launch) 同时启动串口程序 MicroXRCEAgent 和估计器，只读飞控数据。它不解锁、不发执行器指令，也不启动混控或控制器。没有上锁状态时估计无效。
+[auv2_estimate.launch](src/rov_bringup/launch/auv2_estimate.launch) 同时启动串口程序 MicroXRCEAgent 和估计器，只读飞控数据。它不解锁、不发执行器指令，也不启动混控或控制器。初次对齐或重置后重对齐要求新鲜上锁状态。通过对齐后，解锁或暂时收不到飞控状态时仍传播估计。与笔记本联调见 [§18.6](#auv2-wired)。
 
 ```text
 Pixhawk 上电 → 自动启动 ms5837 和 uxrce_dds_client → TELEM2 → Jetson /dev/ttyTHS1
@@ -2769,7 +2769,7 @@ source /home/nvidia/Desktop/main/Control_Sys_AUV/ROV_Control/install/setup.bash
 export FASTDDS_BUILTIN_TRANSPORTS=SHM
 ```
 
-**每次使用。** 推进器动力和信号断开，飞控保持上锁。先把艇放稳，启动后预留约 20 s，再看下表的有效位。最短 5 s 静止对齐从收到新鲜上锁状态和合格 IMU 样本后开始。单独测转动时，建议姿态和深度都有效后再放稳至少 10 s，再缓慢手动转动艇体。这是试验建议，软件没有额外倒计时。超过近静止门限只暂停重力校正，IMU 继续传播。收到解锁报告或上锁状态超时，程序会清空估计。Ctrl+C 同时停止两个程序。同一串口只能有一个 Agent，已有 Agent 在运行时加 `start_agent:=false`。
+**每次使用。** 推进器动力和信号断开，飞控保持上锁。先把艇放稳，启动后预留约 20 s，再看下表的有效位。最短 5 s 静止对齐从收到新鲜上锁状态和合格 IMU 样本后开始。单独测转动时，建议姿态和深度都有效后再放稳至少 10 s，再缓慢手动转动艇体。这是试验建议，软件没有额外倒计时。超过近静止门限只暂停重力校正，IMU 继续传播。解锁或上锁状态超时会禁止弱纠偏。迟到的解锁报告若推翻对齐期间的上锁条件，须重新对齐。Ctrl+C 同时停止两个程序。同一串口只能有一个 Agent，已有 Agent 在运行时加 `start_agent:=false`。
 
 ```bash
 ros2 launch rov_bringup auv2_estimate.launch
@@ -2779,12 +2779,13 @@ ros2 topic echo /auv2/state/eskf/estimate
 
 | 字段 | 正常值 | 含义 |
 |---|---|---|
-| `disarmed_fresh`、`sources_consistent` | `true` | 上锁状态持续更新，话题发布者没有冲突 |
+| `status_fresh`、`disarmed_fresh`、`sources_consistent` | `true` | 台架要求上锁。`status_fresh=false` 时锁态未知，`report_us` 是估计报告时刻 |
 | `attitude_valid`、`depth_valid` | `true` | 静止对齐完成，外压通过检查 |
 | `air_device_id`、`water_device_id` | `4028193`、`5142033` | 空气气压来自机内，水压来自外置探头 |
 | `imu_interruptions` | 按启动和运行分开看 | 本进程累计 IMU 中断次数。原因和接收时刻见 `last_imu_fault`、`last_imu_fault_us` |
 | `imu_interruptions_after_alignment` | `0` | 首次对齐后累计的 IMU 中断次数。重新对齐也不清零 |
-| `reset_count` | 首次对齐后不增加 | 包括上锁状态、时钟、发布者等其他来源触发的重置 |
+| `reset_count` | 首次对齐后不增加 | 核查时钟、发布者、对齐条件和 IMU 的实际重置原因 |
+| `tilt_motion_skips`、`tilt_degraded`、`tilt_weak_updates` | 静置后无持续冲突 | 依次记录运动跳过次数、持续方向冲突和上锁稳定后弱校正次数 |
 | `imu_short_gaps` | 与原始数据逐次核对 | 本进程获准的单帧近似次数，单独统计 |
 | `last_gap_missing_us`、`last_short_gap_us` | 无近似时均为 `0` | 最近一次近似的陀螺覆盖差，以及缺口后第一帧的源时刻，单位均为 μs |
 | `imu_degraded` | 正常为 `false` | 近似后 2 s 内为 `true`，仍要分别检查姿态和深度是否有效 |
@@ -2793,7 +2794,7 @@ ros2 topic echo /auv2/state/eskf/estimate
 | `depth_reset_count` | 常规静置时不增加 | 本段内垂向恢复次数。恢复帧仍无效，下一合格压力正常融合后才重新有效 |
 | `tilt_accepted`、`tilt_rejected` | 静稳时观察接受次数增长 | 本段内重力校正接受、拒收次数。运动门限未通过时不尝试校正，两项都不增加 |
 
-**第 4 步验收（2026-12-24 更新）。** 先确认启动日志中的 IMU 覆盖容差、参考周期和恢复期依次为 500、4500 和 2000000 μs。默认值来自[八桨配置](src/rov_bringup/config/auv2_estimation.yaml)的 `timing` 部分。只编辑安装目录的副本会在重新安装时被覆盖。旧 YAML 缺少 `imu_short_gap_period_us` 时关闭近似，和显式设为 0 一样。启动日志还应显示深度恢复 1000000 μs、倾角校正开、静止 200000 μs、间隔 50000 μs。核对安装的八桨 YAML 中 `pressure.recovery_margin_m` 为 0.15、`recovery_speed_m_s` 为 3.0。不要再加载旧测试用的 `offline_gyro_500.yaml`。两个新开关、失效边界与重放规则见[上锁状态下的运动](docs/PATH_TRACKING_DESIGN.md#auv2-depth-tilt)。
+**第 4 步验收（2026-12-24 更新）。** 先确认启动日志中的 IMU 覆盖容差、参考周期和恢复期依次为 500、4500 和 2000000 μs。默认值来自[八桨配置](src/rov_bringup/config/auv2_estimation.yaml)的 `timing` 部分。只编辑安装目录的副本会在重新安装时被覆盖。旧 YAML 缺少 `imu_short_gap_period_us` 时关闭近似，和显式设为 0 一样。启动日志还应显示深度恢复 1000000 μs、倾角校正开、静止 200000 μs、间隔 50000 μs。核对安装的八桨 YAML 中 `pressure.recovery_margin_m` 为 0.15、`recovery_speed_m_s` 为 3.0。不要再加载旧测试用的 `offline_gyro_500.yaml`。两个新开关、失效边界与重放规则见[上锁对齐和运动中的估计](docs/PATH_TRACKING_DESIGN.md#auv2-depth-tilt)。
 
 1. **启动段单列。** 录下完整启动过程、原始 IMU、飞控状态、两路压力、空气选源和估计输出。记录数据到齐、首次姿态有效、首次深度有效的时间和启动中断数。等不到有效状态不能通过。启动中断数为总次数减去首次对齐后的次数。
 2. **运行段检查连续性。** 从首次姿态有效开始，要求上锁新鲜、来源一致、空气源保持机内、姿态不中断、无新增重置。深度从第一次有效起持续有效。建议两项都有效后再静置记录至少 60 s。用整段数据核对，不能用一张末帧截图验收。
@@ -2841,7 +2842,7 @@ ros2 topic echo /auv2/state/eskf/estimate
 | 瞬间改变 20 cm | 45 帧被拒，深度无效约 2 s 后恢复 |
 | 丢 1 帧 IMU | 姿态和深度无效约 8 s，静止重对齐后恢复 |
 
-**MEE 复测（2026-12-24，启用深度恢复与倾角校正）。** 下表使用同一段 12 月 17 日实录静止 IMU（10,574 帧）。单独回放原包时指定 `water_id: 0`，倾角接受 985 次、拒收 0 次，未近似或中断。该包没有外压。其他行只取真实 IMU 样本和源时刻，给 [EstimationSession](src/rov_auv2_estimation/src/session.cpp) 合成上锁、机内选源和 20 Hz 外压。IMU 接收时刻设为源时间加 10 ms，外压采样比发布时间早 8860 µs，30 s 后改变压力，参考气压 101300 Pa。只模拟探头移动，飞控没有相应运动。
+**旧版 `f4fa484` 的 MEE 复测（2026-12-24，启用深度恢复与倾角校正）。** 下表使用同一段 12 月 17 日实录静止 IMU（10,574 帧）。单独回放原包时指定 `water_id: 0`，倾角接受 985 次、拒收 0 次，未近似或中断。该包没有外压。其他行只取真实 IMU 样本和源时刻，给 [EstimationSession](src/rov_auv2_estimation/src/session.cpp) 合成上锁、机内选源和 20 Hz 外压。IMU 接收时刻设为源时间加 10 ms，外压采样比发布时间早 8860 µs，30 s 后改变压力，参考气压 101300 Pa。只模拟探头移动，飞控没有相应运动。
 
 每条带噪工况各用 6 组标准差 62 Pa 的独立高斯噪声，同一种子分别关闭两项、只开倾角、只开恢复、两项都开。表内角度是每次运行中重力方向相对首次对齐的最大变化，区间为 6 次的最小值到最大值。它反映姿态受压力牵动的程度，不给出绝对角度精度。
 
@@ -2861,6 +2862,12 @@ ros2 topic echo /auv2/state/eskf/estimate
 **深度恢复的反例。** 复用静止实测 IMU，从约第 25 秒起注入 20 Hz 合成水压，每组 6 个噪声种子。外压在 4 m 和 6 m 交替时，旧计时每组误重置 1 次，在 1–6 m 随机跳动时误重置 9–12 次。加入相邻读数检查后，两种输入均未触发重置。持续变到 4 m 仍正常触发一次恢复，约 1.10 s 后深度重新有效。原来 128 组对照结果不变。单探头仍有局限，持续错误的稳定读数可能触发恢复。随机跳动约 13–16 s 后，正常融合也可能接受错误读数，这与关闭恢复时一致。以上均为 MEE 本机试验。
 
 **构建核对。** MEE 用 v4 和 v5 两套消息各通过 48 个 GoogleTest 用例（适配与会话 26、估计 15、录包 7）。colcon 另统计 3 个 CTest 入口。41 个非 ROS 用例通过 AddressSanitizer 和 UndefinedBehaviorSanitizer。Jetson 须先用实机 v5 原包回放，再按本节重做第 4 步。
+
+**12 月 24 日追加的运动对照。** 上面 48 项构建和运动反例保留为 `f4fa484` 的结果。当前工作区调整了[会话](src/rov_auv2_estimation/src/session.cpp)、[倾角和深度融合](src/rov_auv2_estimation/src/auv_eskf.cpp)以及本包内数学核心。飞控状态只约束初次对齐、重对齐和弱纠偏。解锁或状态过期不清空已对齐的估计。重大的 IMU 缺口、时钟回退等仍会使估计失效。录包工具对台架运行仍要求全程上锁，`lock_lost` 单独报告。
+
+- [水平加减速对照](src/rov_auv2_estimation/test/test_motion.cpp)的 40 组理想合成输入覆盖不同等待时间、加速度、是否反向减速及倾角开关。每组俯仰误差峰值小于 0.30°。冲突连续 3 s 标为降级。模拟约 2° 初始误差时，上锁稳定后弱纠偏，10 s 时余约 0.062°。解锁、上锁状态不明和较大冲突不放宽。仅靠加计无法区分缓慢持续加速和真实倾斜。
+- 无有效 DVL 对底速度时，深度只直接更新垂向位置、速度及相应协方差。相同转向输入下，单独增加 10 cm 等效压力，停车 60 s 后俯仰误差由 −0.714° 降至约零。真实升沉的合成对照中，最大深度误差约 0.081 mm。20 cm 等效压力突变时深度暂失效 155 ms，最后仍会跟到错误的 20 cm。该修改隔离压力对倾角的影响，无法判别持续的水压偏差。
+- 12 月 17 日 v4 静止原包重新回放，119 帧上锁、10,574 帧 IMU，倾角接受 984 次，运动筛选跳过 14 次，IMU 中断和重置均为零。原包没有水压。v5 真机联合复测另做。
 
 **设备号与实机记录**
 
@@ -2907,4 +2914,93 @@ ctest --test-dir "$out" --output-on-failure
 
 12 月 23 日复核 MEE 工作区与前一日 Jetson 离线源码清单，48 个文件逐项一致。MEE 在 Ubuntu 24.04 重新构建，手柄 11 项、采样和估计 24 项、推力分配 8 项均通过。另用本机 TCP 回环按 `idle` 回中、`hold` 使能、单轴 +550 依次验证。左杆前推得到 T1–T4 各 +500，右杆前推得到 T5–T8 为 −500、−500、+500、+500，另一组均为零。摇杆仍偏转时松开使能，八路立即回显零。未回中再次按使能仍为零。数值均为相对指令的千分数。下一步按同样顺序跨机核对，真实停机须另测飞控输出。
 
-12 月 24 日在 MEE 重新构建，6 个核心测试、5 个 TCP 回环测试通过。另用真实回显程序在本机模拟 1200 轮，覆盖初接按住、回中、正反方向、斜推、输入丢失与重新接管，最后收到同序号 `stopped` 和八个零。只验证了本机协议。见[笔记本客户端与艇端网关分工](docs/PATH_TRACKING_DESIGN.md#auv2-urgc-plan)。
+12 月 24 日在 MEE 重新构建，6 个核心测试、5 个 TCP 回环测试通过。另用真实回显程序在本机模拟 1200 轮，覆盖初接按住、回中、正反方向、斜推、输入丢失与重新接管，最后收到同序号 `stopped` 和八个零。当时只验证了本机协议。见[笔记本客户端与艇端网关分工](docs/PATH_TRACKING_DESIGN.md#auv2-urgc-plan)。
+
+<a id="auv2-wired"></a>
+
+### 18.6 笔记本、Jetson 和八路输出的软件联调
+
+**连接方式。** 笔记本网口与 Jetson 网口用一根网线直连，也可接同一交换机。建议笔记本设 `192.168.58.1/24`，Jetson 设 `192.168.58.2/24`，两端有线网口的网关、DNS 留空。若和现有网络重叠，一起换空闲子网并同步修改 `bind`、`peer` 和站端地址。只允许指定笔记本访问对应 TCP 端口。以下为配置示例，本轮未修改任何网卡。
+
+笔记本主动连 Jetson。TCP 8810 接收艇况，17882 只回显八路归一化请求。17883 属于单独启动的双向证书服务，空跑与执行必须匹配。网页只连笔记本本地 URGC。ROS 2 留在 Jetson，串口只由一个 Agent 持有。滑翔机订阅、手动控制与日志不进入本链路。[接口、时限和停机顺序](docs/PATH_TRACKING_DESIGN.md#auv2-urgc-plan)
+
+**新版本构建。** `AuvEstimate` 消息定义变更，估计器和网关要一起重编。在已具备 ROS 2 Jazzy、对应 v5 消息、JsonCpp、OpenSSL 开发库与 GoogleTest 的 Linux 上，用新的 Bash 窗口从 `ROV_Control` 运行。检测到旧 v4 消息时输出包只建纯计算部分。下例指定 Jetson 的 v5 路径，MEE 要换成本机 v5 工作区。
+
+```bash
+source /opt/ros/jazzy/setup.bash
+source /home/nvidia/auv2_deps/px4_ws_672f8660e0/install/local_setup.bash
+pkgs=(rov_auv2_estimation rov_auv2_manual rov_auv2_gateway rov_auv2_output rov_bringup)
+colcon build --paths "${pkgs[@]/#/src/}" --packages-select "${pkgs[@]}" \
+  --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DAUV2_WITH_PX4=ON -DAUV2_ENABLE_PX4_OUTPUT=OFF
+source install/setup.bash
+export FASTDDS_BUILTIN_TRANSPORTS=SHM
+for pkg in "${pkgs[@]:0:4}"; do
+  ctest --test-dir "build/$pkg" --output-on-failure || break
+done
+```
+
+**纯软件复现。** 以下三条命令在三个独立终端分别执行。每个终端都在 `ROV_Control` 目录，先执行 `source install/setup.bash` 和 `export FASTDDS_BUILTIN_TRANSPORTS=SHM ROS_DOMAIN_ID=92`。选择空闲的非零域。不启动串口或实艇启动文件。
+
+```bash
+# 终端一，合成 IMU、两路压力、空气源、飞控状态和共同仿真时钟
+python3 -B src/rov_auv2_gateway/test/sim_sensors.py --clock
+
+# 终端二，订阅同一组测试话题
+ros2 run rov_auv2_estimation auv2_estimation_node --ros-args \
+  -p use_sim_time:=true -r __ns:=/auv2 -p config:="$PWD/src/rov_bringup/config/auv2_estimation.yaml" \
+  -r /fmu/out/sensor_combined:=/auv2_test/imu -r /fmu/out/vehicle_status_v5:=/auv2_test/status \
+  -r /fmu/out/vehicle_air_data:=/auv2_test/air \
+  -r /fmu/out/sensor_baro0:=/auv2_test/baro0 -r /fmu/out/sensor_baro1:=/auv2_test/baro1
+
+# 终端三，仅监听回环
+ros2 launch rov_bringup auv2_gateway.launch origin:=sim use_sim_time:=true echo:=true
+```
+
+Windows 在 `Underwater-Glider/station` 目录新开一个 PowerShell，按下列方式连接本机 WSL 的回环端口。需要已安装站端依赖的虚拟环境和 WSL 本机端口转发。打开 [本机状态](http://127.0.0.1:8000/api/v1/state)，或通过 `/api/v1/ws/state` 连续检查。若端口占用，同时修改网关的 `port`、`echo_port` 和站端的 `URGC_AUV2_PORT`、`URGC_AUV2_MANUAL_PORT`。
+
+```powershell
+$env:URGC_VEHICLE = 'auv2'
+$env:URGC_AUV2_HOST = '127.0.0.1'
+$env:URGC_AUV2_ID = 'auv2-lab'
+$env:URGC_AUV2_ORIGIN = 'sim'
+$env:URGC_AUV2_MANUAL = 'sim'
+.\.venv\Scripts\python.exe -B -m groundstation
+```
+
+检查 `vehicle.model=AUV2`、`origin=sim`，对齐后深度约 0.10 m，绝对航向为空。模拟锁态每 15 s 切换，姿态和深度持续有效。检查 `auv_echo` 当前序号、四轴和八路回显。模拟器会主动插入 `lost`。退出时先在 Windows 后台按 Ctrl+C，查看艇端同序号 `stopped` 和八个零，再依次停止网关、估计器和数据源。只关浏览器不会停止后台。
+
+**后续实物回显。** 两端同步、重新构建后，保持上锁，推进器动力和信号断开。按 §18.4 启动只读估计。另一终端加载同一工作区和同一 DDS 域，运行 `ros2 launch rov_bringup auv2_gateway.launch bind:=192.168.58.2 peer:=192.168.58.1 echo:=true`。笔记本按站端 `groundstation/README.md` 的「Windows 笔记本 AUV2 后台启动」使用 `origin=live`，依次试 `off`、`sim`、`pad`。先回中并松开 LB，按住 LB 后试左杆前后与偏航、右杆俯仰与横滚。检查松开、拔手柄、X 停止、拔网线和重连。重连只恢复观察，操纵需重新启动，禁止自动继续旧杆量。
+
+**执行边界。** [执行包](src/rov_auv2_output/)与网关分别启动。默认新构建只安装空跑程序。测试程序限非零域、本机回环、`/auv2_test/in/`，不安装。独立 PX4 程序本轮只编译，没有启动。它只请求八路归一化量及 Offboard 心跳，不发解锁、切模式或参数命令。还须实测 T1–T8 对应的 AUX 通道、双向配置、零指令、中立脉宽、失联和上锁波形，之后再决定通动力。软件回执只表示程序处理或提交了指令。
+
+**独立空跑。** 先启动网关和空跑程序，再启动 URGC。后端不会在一次失败的操纵连接后自动重新接管。空跑可观察八路映射和保护判据，程序不创建电机指令和心跳发布者。下例使用本机回环，需已准备各自的证书。默认服务端艇名 `auv2-lab`，操作者证书名 `operator-lab`。把环境变量 `AUV2_CERT_DIR` 指向艇端证书目录。八路同号、同向和 0.2 仅给软件算例，不可作为实际电调参数。
+
+```bash
+# 独立终端，已加载 v5、ROS 2 和工作区。与网关使用同一个本机域。
+export FASTDDS_BUILTIN_TRANSPORTS=SHM
+ros2 run rov_auv2_output auv2_output_dry --ros-args -r __ns:=/auv2 \
+  -p bind:=127.0.0.1 -p peer:=127.0.0.1 -p port:=17883 \
+  -p ca:="$AUV2_CERT_DIR/ca.pem" -p certificate:="$AUV2_CERT_DIR/auv2-lab.pem" \
+  -p key:="$AUV2_CERT_DIR/auv2-lab.key" \
+  -p 'motor:=[1,2,3,4,5,6,7,8]' -p 'sign:=[1,1,1,1,1,1,1,1]' \
+  -p 'limit:=[0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2]'
+
+# 另一终端观察本地诊断
+ros2 topic echo /auv2/output/preview
+```
+
+- 空跑只用本机时钟，监听 `/fmu/out/vehicle_status_v5`。上面的纯仿真数据源只给 `/auv2_test/status`，不接入空跑程序。没有状态时应显示 `need_fresh_status`。不要为了出现 `active` 解锁实物。使用测试域的 `ctest --test-dir build/rov_auv2_output --output-on-failure` 可以自动生成临时测试证书和模拟锁态，测试端只发到测试话题。
+- 跨机时把 `bind`、`peer` 改成对应网口地址。站端保留艇号、主机和正确的艇况来源，选 `URGC_AUV2_MANUAL=dry`，设置 `URGC_AUV2_CA`、`URGC_AUV2_CERT`、`URGC_AUV2_KEY` 为站端专用证书链和私钥路径。只用 XInput 接口，固定模拟输入 `sim` 只接 17882。艇端没有发出任何 ROS 执行指令时，应看到 `published_kind=none`。
+- 上锁状态来自独立的飞控话题。核对 `armed_time` 和 `nav_state_timestamp`，两者任一变化都要终止原操纵会话。即使两次收到的状态都是已解锁且处于 Offboard，也不能沿用上次杆量。握手前的端口探测不消耗接管机会，成功接管后失联需要两端重新启动。
+- 在 `dry` 和 `execute` 模式，后台先等待指定手柄上线、松开 LB 且四轴回中，才连接 17883。等待时 `auv_manual.error` 显示原因，按 X 取消本次接管，仍可查看艇况。
+
+**2026-12-24 本机验证。** MEE 的 Windows 后台连接同机 WSL。统一仿真时钟下连续 600.231 s 收到 11,764 个同序号应答和 11,997 份四组有效的艇况快照。模拟器主动插入 1,470 次手柄丢失，结束时确认 `stopped` 和八个零。前两次用墙钟驱动的模拟出现过间断，同时记录到 WSL 墙钟跳变。实艇时间检查保持原值。另一次证书空跑先探测端口，模拟手柄晚到，1.12 s 回中，1.141 s 收到首条回执，推杆、松手和 X 停止均符合预期，80 个回执均无实际发布。
+
+| 检查环境 | 结果 |
+|---|---|
+| Jazzy，v5 测试消息 | 103 项通过。估计 62，操纵 11，网关 8，输出 22。输出组另连续四轮通过 |
+| Jazzy，历史 v4 消息 | 91 项通过。仅验证兼容部分，不构建 v5 执行端 |
+| Windows 站端 | 276 项通过。1 项符号链接测试因 Windows 权限跳过，在 WSL 单项补跑通过 |
+
+本机对照和故障注入的详细记录保存在 MEE 工作区 `outputs/AUV2_20261224/AUV2_MEE_wired.json`。网线两端、真实手柄、Jetson 和 6C 的波形及停转还需单独验收。

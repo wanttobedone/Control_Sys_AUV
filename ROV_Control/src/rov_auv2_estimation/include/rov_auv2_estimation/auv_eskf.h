@@ -31,6 +31,8 @@ struct EstimatorConfig
   Time tilt_interval_us = 50000; // 避免将密集的相关比力反复当成独立观测
   double tilt_gyro_limit_rad_s = 0.05;
   double tilt_accel_tolerance_m_s2 = 0.50;
+  double tilt_transverse_limit_m_s2 = 0.30; // 垂直于预测重力轴的比力上限，单位 m/s²
+  Time tilt_conflict_us = 3000000; // 方向持续不符的告警时间，也是上锁低动态复查时间
   double tilt_variance_m2_s4 = 0.25;
   double tilt_nis_gate = 11.345;
   Time dvl_timeout_us = 500000;
@@ -63,6 +65,9 @@ struct Estimate
   ug_ekf::Diagnostics diagnostics;
   std::uint64_t resets = 0;
   std::uint64_t replayed_steps = 0;
+  std::uint64_t tilt_motion_skips = 0;
+  bool tilt_degraded = false;
+  std::uint64_t tilt_weak_updates = 0;
 };
 
 // 外层只接受同一时基的测量。使用单线程串行调用，不持有 ROS 节点或环境时钟。
@@ -74,11 +79,17 @@ public:
   Check onImu(const ImuSample &imu);
   Check onDepth(const DepthSample &depth);
   Check onDvl(const DvlSample &dvl);
+  // 解锁或状态未知消息晚于 IMU 到达时，撤回历史中受影响的上锁许可。
+  Check revokeDisarmedFrom(Time stamp_us);
   Estimate estimate(Time now_us) const;
   void reset();
   bool aligned() const
   {
     return latest_.filter.initialized();
+  }
+  bool usedForAlignment(Time stamp_us) const
+  {
+    return aligned() && stamp_us >= alignment_begin_us_ && stamp_us <= epoch_us_;
   }
   const ug_ekf::Mat15 &covariance() const
   {
@@ -97,6 +108,12 @@ private:
     double pressure_m = kInvalid; // 与 pressure_us 同帧的感压面深度，向下为正
     Time still_since_us = 0;
     Time tilt_us = 0; // 最近一次尝试更新倾角的源时刻
+    std::uint64_t tilt_motion_skips = 0; // 运动筛选逐 IMU 步计数，重放时随快照回退
+    Time conflict_since_us = 0;
+    Time weak_since_us = 0;
+    Vec3 weak_reference = Vec3::Zero(); // 上锁静稳段首帧的比力，用来检查三轴读数的变化
+    bool tilt_degraded = false;
+    std::uint64_t tilt_weak_updates = 0;
     Time dvl_us = 0;
     Time last_lock_us = 0;
     int locked_frames = 0;
@@ -115,6 +132,7 @@ private:
 
   Check align(const ImuSample &imu);
   Check enqueue(Time t, const DepthSample *depth, const DvlSample *dvl);
+  Check replayFrom(Time stamp_us);
   bool advance(const ImuSample &imu);
   bool predictTo(Time t, const ImuSample &imu);
   void applyDepth(const DepthSample &depth);
@@ -124,6 +142,7 @@ private:
 
   EstimatorConfig cfg_;
   Time epoch_us_ = 0;
+  Time alignment_begin_us_ = 0;
   std::deque<ImuSample> alignment_;
   StateAtTime base_; // 可回放区间左端的完整快照，已经包含该时刻的量测
   StateAtTime latest_;

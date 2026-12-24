@@ -77,7 +77,9 @@ inline Time sourceUs(std::uint64_t value)
 
 inline void receive(EstimationSession &session, const Status &m, Time now)
 {
-  session.onStatus(sourceUs(m.timestamp), m.arming_state == Status::ARMING_STATE_DISARMED, now);
+  const bool disarmed = m.arming_state == Status::ARMING_STATE_DISARMED;
+  session.onStatus(sourceUs(m.timestamp), disarmed, now,
+                   disarmed || m.arming_state == Status::ARMING_STATE_ARMED);
 }
 
 inline void receive(EstimationSession &session, const Imu &m, Time now)

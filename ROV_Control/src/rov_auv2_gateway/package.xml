@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rov_auv2_gateway</name>
+  <version>0.1.0</version>
+  <description>AUV2 read-only telemetry for the wired URGC station.</description>
+  <maintainer email="maintainer@example.invalid">ROV_Control maintainer</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rov_auv2_estimation</depend>
+  <depend>libjsoncpp-dev</depend>
+  <test_depend>libgtest-dev</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>rosgraph_msgs</test_depend>
+  <test_depend>px4_msgs</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

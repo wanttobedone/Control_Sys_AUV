@@ -281,6 +281,9 @@ TEST(Estimator, DepthConsistencyUsesSamplingInterval)
 TEST(Estimator, TiltCorrectsDriftOnlyAtRest)
 {
   auto cfg = settings();
+  // 专项检查原滤波器纠偏能力。下方人为引入 0.0566 rad（约 0.55 m/s²）
+  // 的两轴误差，须显式允许这么大的偏差进入观测，默认门限的边界另测。
+  cfg.tilt_transverse_limit_m_s2 = 0.60;
   AuvEskf active(cfg);
   cfg.tilt_enabled = false;
   AuvEskf reference(cfg);
@@ -313,6 +316,54 @@ TEST(Estimator, TiltCorrectsDriftOnlyAtRest)
   EXPECT_FALSE(a.xy_valid);
 }
 
+TEST(Estimator, HorizontalAccelerationCannotMasqueradeAsTiltAndCorrectionResumes)
+{
+  // 水平比力 1 m/s² 与重力的合量仍能通过原模长门。姿态真值始终水平。
+  for (const Vec3 &accel : {Vec3(1., 0., 0.), Vec3(-1., 0., 0.), Vec3(0., .4, 0.)})
+  {
+    AuvEskf f(settings());
+    alignFlat(f);
+    for (int i = 10; i <= 209; ++i)
+    {
+      auto s = imu(i);
+      s.accel_frd_m_s2 += accel;
+      ASSERT_EQ(f.onImu(s), Check::Ok);
+    }
+    const auto moving = f.estimate(imu(209).stamp_us);
+    EXPECT_TRUE(moving.attitude_valid);
+    EXPECT_EQ(moving.diagnostics.accept_tilt, 0u);
+    EXPECT_EQ(moving.tilt_motion_skips, 200u);
+    EXPECT_LT(moving.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), 1e-8);
+    for (int i = 210; i <= 250; ++i)
+    {
+      f.onImu(imu(i));
+    }
+    EXPECT_EQ(f.estimate(imu(250).stamp_us).diagnostics.accept_tilt, 1u);
+  }
+}
+
+TEST(Estimator, RealPitchRotationIsPreserved)
+{
+  AuvEskf f(settings());
+  alignFlat(f);
+  // 用 0.2 rad/s 真实俯仰 1 s，停止后重力约束应继续工作，不能拉回水平。
+  for (int i = 10; i < 310; ++i)
+  {
+    auto s = imu(i);
+    const double pitch = std::min(i - 9, 200) * .001;
+    s.gyro_frd_rad_s.y() = i < 210 ? .2 : 0.;
+    s.accel_frd_m_s2 = Eigen::AngleAxisd(-pitch, Vec3::UnitY()) * Vec3(0, 0, -9.81);
+    ASSERT_EQ(f.onImu(s), Check::Ok);
+  }
+  const auto z = f.estimate(imu(309).stamp_us);
+  EXPECT_GT(z.diagnostics.accept_tilt, 0u);
+  const Eigen::Quaterniond truth(Eigen::AngleAxisd(.2, Vec3::UnitY()));
+  EXPECT_LT(z.q_local_frd.angularDistance(truth), .002);
+  auto bad = settings();
+  bad.tilt_transverse_limit_m_s2 = 0.;
+  EXPECT_THROW(AuvEskf{bad}, std::invalid_argument);
+}
+
 TEST(Estimator, MotionBlocksTiltAndInvalidDirectionIsRejected)
 {
   AuvEskf f(settings());
@@ -330,14 +381,15 @@ TEST(Estimator, MotionBlocksTiltAndInvalidDirectionIsRejected)
     }
     else
     {
-      // 模长看似正常，实际比力方向倒置。通过运动筛选也必须被创新门限拒绝。
+      // 模长看似正常，实际比力方向倒置。方向检查在调用核心前就会撤下校正。
       sample.accel_frd_m_s2.z() = 9.81;
     }
     f.onImu(sample);
   }
   const auto state = f.estimate(imu(199).stamp_us);
   EXPECT_EQ(state.diagnostics.accept_tilt, 0u);
-  EXPECT_EQ(state.diagnostics.reject_tilt, 2u);
+  EXPECT_EQ(state.diagnostics.reject_tilt, 0u);
+  EXPECT_EQ(state.tilt_motion_skips, 190u);
   EXPECT_TRUE(state.attitude_valid);
 }
 
@@ -415,6 +467,98 @@ TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
   }
   EXPECT_EQ(late.onDepth(z), Check::Late);
   EXPECT_EQ(late.onDepth({imu(250).stamp_us, 0, .1}), Check::Stale);
+}
+
+TEST(Estimator, DepthUsesLockAtSampleTimeEvenOnReplay)
+{
+  // 非零前向杆臂让水压与俯仰直接相关。只有已经采用且未过期的对底速度才允许全量修正。
+  // 同戳失锁、迟到压力和后续重新锁底均应按历史快照执行。
+  for (int mode = 0; mode < 4; ++mode)
+  {
+    auto cfg = settings();
+    cfg.tilt_enabled = false;
+    cfg.pressure_arm_frd_m = Vec3(.25, 0, 0);
+    cfg.dvl_timeout_us = 50000;
+    AuvEskf ordered(cfg), delayed(cfg);
+    alignFlat(ordered);
+    alignFlat(delayed);
+    const auto t = imu(30).stamp_us;
+    const DepthSample depth{t, .10, .0025};
+    const DvlSample lock{imu(mode == 2 ? 19 : 20).stamp_us, true, Vec3::Zero(),
+                         .001 * Mat3::Identity()};
+    const DvlSample loss{t, false};
+    for (auto *f : {&ordered, &delayed})
+    {
+      if (mode != 0)
+      {
+        ASSERT_EQ(f->onDvl(lock), Check::Ok);
+      }
+    }
+    if (mode == 3)
+    {
+      ASSERT_EQ(ordered.onDvl(loss), Check::Ok);
+    }
+    ASSERT_EQ(ordered.onDepth(depth), Check::Ok);
+    for (int i = 10; i <= 35; ++i)
+    {
+      ASSERT_EQ(ordered.onImu(imu(i)), Check::Ok);
+      ASSERT_EQ(delayed.onImu(imu(i)), Check::Ok);
+    }
+    // 第 1 组刚好在 50 ms 有效边界。第 2 组在观测前 55 ms 锁底，已经超时。
+    const auto before = ordered.estimate(imu(35).stamp_us);
+    ASSERT_TRUE(before.depth_valid);
+    EXPECT_NEAR(before.depth_m, .10, .002);
+    EXPECT_EQ(before.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()) > 1e-6, mode == 1);
+    const DvlSample relock{imu(34).stamp_us, true, Vec3::Zero(), .001 * Mat3::Identity()};
+    ASSERT_EQ(ordered.onDvl(relock), Check::Ok);
+    ASSERT_EQ(delayed.onDvl(relock), Check::Ok);
+    ASSERT_EQ(delayed.onDepth(depth), Check::Ok);
+    if (mode == 3)
+    {
+      ASSERT_EQ(delayed.onDvl(loss), Check::Ok);
+    }
+    const auto a = ordered.estimate(imu(35).stamp_us);
+    const auto b = delayed.estimate(imu(35).stamp_us);
+    EXPECT_EQ(b.diagnostics.accept_depth, 1u);
+    EXPECT_TRUE(b.velocity_valid);
+    EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-12);
+    EXPECT_NEAR(a.depth_m, b.depth_m, 1e-12);
+    EXPECT_TRUE(ordered.covariance().isApprox(delayed.covariance(), 1e-12));
+    EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(delayed.covariance()).info(), Eigen::Success);
+  }
+}
+
+TEST(Estimator, LatePressurePreservesPastTiltRecoveryPermission)
+{
+  // 先上锁形成纠偏条件，在解锁之后才收到纠偏前的水压。历史重放仍须在同一帧纠偏。
+  AuvEskf ordered(settings()), delayed(settings());
+  alignFlat(ordered);
+  alignFlat(delayed);
+  const DepthSample pressure{imu(640).stamp_us - 1000, .02, .0025};
+  for (int i = 10; i <= 685; ++i)
+  {
+    auto sample = imu(i);
+    if (i < 50)
+    {
+      sample.gyro_frd_rad_s.y() = .175;
+    }
+    sample.disarmed_since_us = i < 660 ? origin : 0;
+    if (i == 639)
+    {
+      ASSERT_EQ(ordered.onDepth(pressure), Check::Ok);
+    }
+    ASSERT_EQ(ordered.onImu(sample), Check::Ok);
+    ASSERT_EQ(delayed.onImu(sample), Check::Ok);
+  }
+  ASSERT_EQ(delayed.onDepth(pressure), Check::Ok);
+  const auto a = ordered.estimate(imu(685).stamp_us);
+  const auto b = delayed.estimate(imu(685).stamp_us);
+  EXPECT_GT(a.tilt_weak_updates, 0u);
+  EXPECT_GT(b.replayed_steps, 0u);
+  EXPECT_EQ(a.tilt_weak_updates, b.tilt_weak_updates);
+  EXPECT_EQ(a.tilt_degraded, b.tilt_degraded);
+  EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-12);
+  EXPECT_TRUE(ordered.covariance().isApprox(delayed.covariance(), 1e-12));
 }
 
 TEST(Estimator, DvlJacobianByFiniteDifferences)

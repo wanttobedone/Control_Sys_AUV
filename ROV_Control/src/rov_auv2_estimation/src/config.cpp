@@ -82,8 +82,16 @@ SessionConfig loadConfig(const std::string &file)
     e.tilt_enabled = tilt["enabled"].as<bool>();
     e.tilt_still_us = tilt["still_us"].as<Time>();
     e.tilt_interval_us = tilt["interval_us"].as<Time>();
+    if (tilt["conflict_us"])
+    {
+      e.tilt_conflict_us = tilt["conflict_us"].as<Time>();
+    }
     e.tilt_gyro_limit_rad_s = tilt["gyro_limit_rad_s"].as<double>();
     e.tilt_accel_tolerance_m_s2 = tilt["accel_tolerance_m_s2"].as<double>();
+    if (tilt["transverse_limit_m_s2"])
+    {
+      e.tilt_transverse_limit_m_s2 = tilt["transverse_limit_m_s2"].as<double>();
+    }
     e.tilt_variance_m2_s4 = tilt["variance_m2_s4"].as<double>();
     e.tilt_nis_gate = tilt["nis_gate"].as<double>();
   }
