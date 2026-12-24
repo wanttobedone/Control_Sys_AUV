@@ -1,16 +1,17 @@
 #include "rov_auv2_estimation/config.h"
 #include <cmath>
 #include <gtest/gtest.h>
+#include <utility>
 
 namespace rov_auv2
 {
 namespace
 {
-RawImu stationary(Time t)
+RawImu stationary(Time t, std::uint32_t span_us = 5000)
 {
   RawImu r;
   r.stamp_us = t;
-  r.gyro_dt_us = r.accel_dt_us = 5000;
+  r.gyro_dt_us = r.accel_dt_us = span_us;
   r.accel_frd_m_s2.z() = -9.81;
   return r;
 }
@@ -36,6 +37,97 @@ TEST(Adapter, SeparateIntervalsAndCenters)
   EXPECT_EQ(s.accel_left_us, 99000);
   EXPECT_EQ(s.accel_right_us, 104000);
   EXPECT_NEAR(s.accel_frd_m_s2.x(), 2.5, 1e-12);
+}
+
+TEST(Adapter, CoverageUsesBothIntegrationWindows)
+{
+  const auto cfg = loadConfig(AUV2_CONFIG);
+  ASSERT_EQ(cfg.adapter.gyro_coverage_tolerance_us, 500);
+  ASSERT_EQ(cfg.adapter.imu_short_gap_period_us, 4500);
+  ASSERT_EQ(cfg.imu_gap_recovery_us, 2000000);
+  // 18:05 同步偏移的最大绝对变化为 432 μs。容差两端都算完整，不能记成补帧。
+  for (const Time offset : {-500, -432, 0, 432, 500})
+  {
+    Px4SampleAdapter a(cfg.adapter);
+    a.decodeImu(stationary(100000, 4500), 100000);
+    const auto next = stationary(104500 + offset, 4500);
+    const auto batch = a.decodeImu(next, next.stamp_us, true);
+    EXPECT_FALSE(batch.discontinuity);
+    EXPECT_EQ(batch.missing_us, 0);
+  }
+  // 12 月 17 日包中有约 9 ms 的完整陀螺积分，加计积分长度可以不同。
+  Px4SampleAdapter a(cfg.adapter);
+  a.decodeImu(stationary(100000, 4500), 100000);
+  auto long_step = stationary(109000, 9000);
+  long_step.accel_dt_us = 7500;
+  auto full = a.decodeImu(long_step, 109000, true);
+  EXPECT_FALSE(full.discontinuity);
+  EXPECT_EQ(full.missing_us, 0);
+
+  // 复现 12 月 23 日 18:05 两个实测陀螺间隔和积分长度，另配 4996 μs 加计窗口。
+  // 9 ms 左右的间隔仅覆盖了一半。保留原始时间与积分长度，等真实加计右端点。
+  for (const auto &pair : {std::pair<Time, unsigned>{8941, 4455}, {9481, 4546}})
+  {
+    Px4SampleAdapter b(cfg.adapter);
+    b.decodeImu(stationary(100000, 4500), 100000);
+    auto next = stationary(100000 + pair.first, pair.second);
+    next.accel_dt_us = 4996;
+    auto batch = b.decodeImu(next, next.stamp_us, true);
+    EXPECT_FALSE(batch.discontinuity);
+    EXPECT_EQ(batch.missing_us, pair.first - pair.second);
+    EXPECT_TRUE(batch.samples.empty());
+    auto right = stationary(next.stamp_us + 4500, 4500);
+    batch = b.decodeImu(right, right.stamp_us, true);
+    ASSERT_FALSE(batch.samples.empty());
+    EXPECT_EQ(batch.missing_us, 0);
+    EXPECT_EQ(batch.samples.front().stamp_us, next.stamp_us);
+    EXPECT_EQ(batch.samples.front().gyro_dt_us, pair.second);
+    EXPECT_EQ(batch.samples.front().accel_right_us, right.stamp_us);
+  }
+}
+
+TEST(Adapter, ShortGapCannotMaskBadWindows)
+{
+  // 间隔减本帧积分长度。负向重叠、略超容差、双帧缺口都不属于单帧。
+  for (const Time step : {500, 3999, 5001, 8499, 9501, 13500, 20001})
+  {
+    SCOPED_TRACE(step);
+    Px4SampleAdapter a(AdapterConfig{});
+    a.decodeImu(stationary(100000, 4500), 100000);
+    const auto bad = stationary(100000 + step, 4500);
+    EXPECT_EQ(a.decodeImu(bad, bad.stamp_us, true).check, Check::Gap);
+  }
+  // 旧包同时含约 4.5、6、7.5 和 9 ms 的积分。即便两路覆盖都正好缺 4.5 ms，
+  // 若缺口任一侧本身是长积分，仍按中断处理，不能仅凭残差认定是孤立短帧。
+  for (const unsigned span : {5956u, 7501u, 9000u})
+  {
+    for (bool long_before : {false, true})
+    {
+      Px4SampleAdapter a(AdapterConfig{});
+      a.decodeImu(stationary(100000, long_before ? span : 4500), 100000);
+      const unsigned next_span = long_before ? 4500 : span;
+      const auto after = stationary(100000 + 4500 + next_span, next_span);
+      EXPECT_EQ(a.decodeImu(after, after.stamp_us, true).check, Check::Gap);
+    }
+  }
+  // 只有陀螺或只有加计缺一个周期，以及两者缺口明显不一致，都要求静止重对齐。
+  for (const auto &lengths : {std::pair<unsigned, unsigned>{4500, 9000}, {9000, 4500}, {4500, 900}})
+  {
+    Px4SampleAdapter a(AdapterConfig{});
+    a.decodeImu(stationary(100000, 4500), 100000);
+    auto bad = stationary(109000, lengths.first);
+    bad.accel_dt_us = lengths.second;
+    EXPECT_TRUE(a.decodeImu(bad, 109000, true).discontinuity);
+  }
+  Px4SampleAdapter a(AdapterConfig{});
+  a.decodeImu(stationary(100000, 4500), 100000);
+  auto clipped = stationary(109000, 4500);
+  clipped.accel_clip = 1;
+  EXPECT_EQ(a.decodeImu(clipped, 109000, true).check, Check::Clipped);
+  a.decodeImu(stationary(120000, 4500), 120000);
+  auto changed = stationary(129000, 4500);
+  changed.gyro_calibration = 2;
+  EXPECT_EQ(a.decodeImu(changed, 129000, true).check, Check::Recalibrated);
 }
 
 TEST(Adapter, BrokenCoverageCalibrationAndClipping)
@@ -346,6 +438,282 @@ TEST(Session, StaleBurstCountsOnceAndRequiresRealignment)
   r.onImu(clipped, 1625000);
   EXPECT_EQ(r.counts().imu_interruptions, 2u);
   EXPECT_FALSE(r.estimate(1625000).attitude_valid);
+}
+
+TEST(Session, OnlyIsolatedGapsAfterAlignment)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 3;
+  cfg.estimator.alignment_duration_us = 0;
+  EstimationSession s(cfg);
+  s.onStatus(1000000, true, 1000000);
+  s.onImu(stationary(1000000), 1000000);
+  // 首次对齐前丢包仍然重头收集。启动中断不计入运行中断。
+  EXPECT_EQ(s.onImu(stationary(1010000), 1010000), Check::Gap);
+  for (Time t = 1015000; t <= 1025000; t += 5000)
+  {
+    s.onImu(stationary(t), t);
+    EXPECT_EQ(s.estimate(t).attitude_valid, t == 1025000);
+  }
+  EXPECT_EQ(s.counts().imu_interruptions, 1u);
+  EXPECT_EQ(s.counts().imu_interruptions_after_alignment, 0u);
+  EXPECT_EQ(s.counts().imu_short_gaps, 0u);
+
+  // 实测积分 5 ms，但相邻时刻差 10 ms。零阶保持用 0.4 rad/s 推进 10 ms，
+  // 预期绕下轴旋转 0.004 rad，只传入一条实测样本，不增加对齐或传播帧数。
+  const auto before = s.counts().imu_steps;
+  auto turn = stationary(1035000);
+  turn.gyro_frd_rad_s.z() = 0.4;
+  ASSERT_EQ(s.onImu(turn, 1035000), Check::Ok);
+  const auto state = s.estimate(1035000);
+  ASSERT_TRUE(state.attitude_valid);
+  const Eigen::Quaterniond expected(Eigen::AngleAxisd(0.004, Vec3::UnitZ()));
+  EXPECT_LT(state.q_local_frd.angularDistance(expected), 1e-10);
+  EXPECT_TRUE(s.imuDegraded());
+  EXPECT_EQ(s.counts().imu_steps, before + 1);
+  EXPECT_EQ(s.counts().last_gap_missing_us, 5000);
+  EXPECT_EQ(s.counts().last_short_gap_us, 1035000);
+  EXPECT_EQ(s.onImu(turn, 1035100), Check::Late);
+  EXPECT_EQ(s.counts().imu_short_gaps, 1u);
+
+  // 重复包没有刷新时基。再缺一帧不能连续近似，真正中断后也要保留历史计数。
+  EXPECT_EQ(s.onImu(stationary(1045000), 1045000), Check::Gap);
+  EXPECT_FALSE(s.estimate(1045000).attitude_valid);
+  EXPECT_FALSE(s.imuDegraded());
+  EXPECT_EQ(s.counts().imu_interruptions, 2u);
+  EXPECT_EQ(s.counts().imu_interruptions_after_alignment, 1u);
+  EXPECT_EQ(s.counts().imu_short_gaps, 1u);
+  EXPECT_EQ(s.counts().last_short_gap_us, 1035000);
+}
+
+TEST(Session, RecoveryRequiresFreshSourceTime)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  EstimationSession s(cfg);
+  s.onStatus(1000000, true, 1000000);
+  s.onImu(stationary(1000000), 1000000);
+  s.onImu(stationary(1005000), 1005000);
+  s.onImu(stationary(1015000), 1015000);
+  ASSERT_TRUE(s.imuDegraded());
+  // 每 5 ms 一帧，收到第 400 帧恰好满 2 s。上锁状态在这期间持续刷新。
+  for (int k = 1; k <= 400; ++k)
+  {
+    const Time t = 1015000 + 5000 * k;
+    if (k % 100 == 0)
+    {
+      s.onStatus(t, true, t);
+    }
+    s.onImu(stationary(t), t);
+    EXPECT_EQ(s.imuDegraded(), k < 400);
+  }
+  EXPECT_EQ(s.onImu(stationary(3025000), 3025000), Check::Ok);
+  EXPECT_EQ(s.counts().imu_short_gaps, 2u);
+  EXPECT_TRUE(s.imuDegraded());
+  EXPECT_EQ(s.estimate(3025000).resets, 0u);
+  s.onStatus(3026000, false, 3026000);
+  EXPECT_FALSE(s.imuDegraded());
+  EXPECT_FALSE(s.estimate(3026000).attitude_valid);
+
+  // 缺口后第一帧的源时刻相差 2 s 整时允许再次近似，早 1 μs 则仍在恢复期。
+  for (const Time delta : {-1, 0})
+  {
+    EstimationSession edge(cfg);
+    edge.onStatus(1000000, true, 1000000);
+    edge.onImu(stationary(1000000), 1000000);
+    edge.onImu(stationary(1005000), 1005000);
+    edge.onImu(stationary(1015000), 1015000);
+    for (int k = 1; k <= 398; ++k)
+    {
+      const Time t = 1015000 + 5000 * k;
+      if (k % 100 == 0)
+      {
+        edge.onStatus(t, true, t);
+      }
+      edge.onImu(stationary(t), t);
+    }
+    const Time second = 3015000 + delta;
+    edge.onImu(stationary(second), second);
+    EXPECT_EQ(edge.counts().imu_short_gaps, delta == 0 ? 2u : 1u);
+    EXPECT_EQ(edge.estimate(second).attitude_valid, delta == 0);
+    EXPECT_EQ(edge.counts().imu_interruptions_after_alignment, delta == 0 ? 0u : 1u);
+  }
+}
+
+TEST(Session, AcceptedClockLeadKeepsAttitudeValid)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  ASSERT_EQ(cfg.adapter.max_clock_lead_us, 2000);
+  for (const Time lead : {300, 2000, 2001})
+  {
+    EstimationSession s(cfg);
+    s.onStatus(1000000, true, 1000000);
+    s.onImu(stationary(1000000), 1000000);
+    s.onImu(stationary(1005000), 1005000);
+    ASSERT_TRUE(s.estimate(1005000).attitude_valid);
+    // 源时钟略领先，积分窗口本身完全连续。判定有效性时应沿用输入的 2 ms 上限。
+    const Time received = 1010000 - lead;
+    const bool accepted = lead <= cfg.adapter.max_clock_lead_us;
+    EXPECT_EQ(s.onImu(stationary(1010000), received), accepted ? Check::Ok : Check::Stale);
+    const auto z = s.estimate(received);
+    EXPECT_EQ(z.attitude_valid, accepted);
+    EXPECT_EQ(s.counts().imu_interruptions_after_alignment, accepted ? 0u : 1u);
+    EXPECT_EQ(s.counts().imu_short_gaps, 0u);
+    if (accepted)
+    {
+      EXPECT_EQ(z.stamp_us, 1010000);
+      EXPECT_EQ(z.resets, 0u);
+      // 仍按原始采样时刻判超时，不移动接收时钟，也不延长有效期。
+      EXPECT_FALSE(s.estimate(1010000 + cfg.estimator.imu_timeout_us + 1).attitude_valid);
+    }
+  }
+}
+
+TEST(Session, SilenceResetsOnceEvenWithFreshPressure)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  EstimationSession s(cfg);
+  s.onStatus(1000000, true, 1000000);
+  s.onImu(stationary(1000000), 1000000);
+  s.onImu(stationary(1005000), 1005000);
+  ASSERT_TRUE(s.estimate(1155000).attitude_valid);
+  // 超过 150 ms 后即使没有下一帧，定时发布也应主动使状态失效。
+  EXPECT_FALSE(s.estimate(1155001).attitude_valid);
+  EXPECT_EQ(s.imuCheck(), Check::ImuTimeout);
+  EXPECT_EQ(s.counts().last_imu_fault, Check::ImuTimeout);
+  s.onAir(cfg.adapter.air_id, 1350000, 1350000);
+  RawBaro baro{1, 1355000, 1350000, cfg.adapter.water_id, true, 101300, 20, 0};
+  EXPECT_EQ(s.onPressure(baro, 1355000), Check::Waiting);
+  EXPECT_EQ(s.estimate(1355000).resets, 1u);
+  EXPECT_EQ(s.counts().imu_interruptions_after_alignment, 1u);
+  EXPECT_EQ(s.counts().imu_rejected, 0u);
+  // 恢复首帧已算作新起点，无须再丢一帧。
+  EXPECT_EQ(s.onImu(stationary(1360000), 1360000), Check::Waiting);
+  EXPECT_EQ(s.onImu(stationary(1365000), 1365000), Check::Ok);
+  EXPECT_TRUE(s.estimate(1365000).attitude_valid);
+  EXPECT_EQ(s.counts().imu_interruptions, 1u);
+}
+
+TEST(Session, SilenceOutlastsStatus)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  // 实时节点有定时回调，回放期间若所有话题同时消失，下一条记录可能已超过上锁超时。
+  // 同一段静默在两种路径下都要撤销上锁，只记一次中断和一次重置。
+  for (bool timer : {false, true})
+  {
+    EstimationSession s(cfg);
+    s.onStatus(1000000, true, 1000000);
+    s.onImu(stationary(1000000), 1000000);
+    s.onImu(stationary(1005000), 1005000);
+    ASSERT_TRUE(s.estimate(1005000).attitude_valid);
+    if (timer)
+    {
+      EXPECT_FALSE(s.estimate(1200000).attitude_valid);
+    }
+    EXPECT_FALSE(s.estimate(3000000).attitude_valid);
+    EXPECT_FALSE(s.locked(3000000));
+    EXPECT_EQ(s.counts().last_imu_fault, Check::ImuTimeout);
+    EXPECT_EQ(s.counts().imu_interruptions_after_alignment, 1u);
+    EXPECT_EQ(s.estimate(3000000).resets, 1u);
+    s.onStatus(3001000, true, 3001000);
+    // 先到一帧积压数据，它仍属于刚才的断流。两帧新实测之后才重新有效。
+    EXPECT_EQ(s.onImu(stationary(1010000), 3002000), Check::Stale);
+    EXPECT_EQ(s.onImu(stationary(3005000), 3005000), Check::Waiting);
+    EXPECT_EQ(s.onImu(stationary(3010000), 3010000), Check::Ok);
+    EXPECT_TRUE(s.estimate(3010000).attitude_valid);
+    EXPECT_EQ(s.estimate(3010000).resets, 1u);
+    EXPECT_EQ(s.counts().imu_interruptions, 1u);
+  }
+}
+
+TEST(Session, StrictModeAndInvalidGapSettings)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  cfg.adapter.imu_short_gap_period_us = 0;
+  EstimationSession s(cfg);
+  s.onStatus(1000000, true, 1000000);
+  s.onImu(stationary(1000000), 1000000);
+  s.onImu(stationary(1005000), 1005000);
+  ASSERT_TRUE(s.estimate(1005000).attitude_valid);
+  EXPECT_EQ(s.onImu(stationary(1015000), 1015000), Check::Gap);
+  EXPECT_FALSE(s.estimate(1015000).attitude_valid);
+  EXPECT_EQ(s.counts().imu_short_gaps, 0u);
+  for (const Time invalid : {-1, 1000, 20000})
+  {
+    cfg.adapter.imu_short_gap_period_us = invalid;
+    EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  }
+  cfg.adapter.imu_short_gap_period_us = 4500;
+  cfg.imu_gap_recovery_us = 10000;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+}
+
+TEST(Session, WaterFaultBreaksRecoveryClock)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  cfg.estimator.alignment_samples = 2;
+  cfg.estimator.alignment_duration_us = 0;
+  EstimationSession s(cfg);
+  // 50 ms 时正常融合，100 ms 起压力跳变。700 ms 时总线错误增加一次，
+  // 750 ms 才能重新计时。1750 ms 恢复垂向状态，1800 ms 才有有效深度。
+  for (int i = 0; i <= 360; ++i)
+  {
+    const Time t = 1000000 + i * 5000;
+    if (i % 50 == 0)
+    {
+      s.onStatus(t, true, t);
+      s.onAir(cfg.adapter.air_id, t, t);
+    }
+    s.onImu(stationary(t), t);
+    if (i > 0 && i % 10 == 0)
+    {
+      const double p = i >= 20 ? 101300.0 + 4 * 9810 : 101300.0;
+      const RawBaro z{1, t, t - 8860, cfg.adapter.water_id, true, p, 22., i >= 140 ? 1u : 0u};
+      const auto check = s.onPressure(z, t);
+      EXPECT_EQ(check, i == 140 ? Check::ErrorIncrease : Check::Ok);
+    }
+    const auto state = s.estimate(t);
+    EXPECT_EQ(state.diagnostics.depth_reset_count, i < 350 ? 0u : 1u);
+    if (i >= 140 && i < 360)
+    {
+      EXPECT_FALSE(state.depth_valid);
+      ASSERT_TRUE(state.attitude_valid);
+    }
+  }
+  const auto final = s.estimate(2800000);
+  EXPECT_TRUE(final.depth_valid);
+  EXPECT_NEAR(final.depth_m, 4., 1e-6);
+  EXPECT_DOUBLE_EQ(s.surfacePa(), 101300.0);
+}
+
+TEST(Session, RecoveryAndTiltSettings)
+{
+  auto cfg = loadConfig(AUV2_CONFIG);
+  auto &p = cfg.estimator;
+  EXPECT_EQ(p.depth_recovery_us, 1000000);
+  EXPECT_TRUE(p.tilt_enabled);
+  EXPECT_EQ(p.tilt_still_us, 200000);
+  EXPECT_EQ(p.tilt_interval_us, 50000);
+  p.depth_recovery_us = -1;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  p.depth_recovery_us = 0;
+  p.tilt_interval_us = 0;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  p.tilt_interval_us = 50000;
+  p.tilt_accel_tolerance_m_s2 = p.gravity_m_s2;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  p.tilt_accel_tolerance_m_s2 = .5;
+  p.tilt_variance_m2_s4 = kInvalid;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
 }
 
 TEST(Session, InvalidSourceAndTimeConfiguration)

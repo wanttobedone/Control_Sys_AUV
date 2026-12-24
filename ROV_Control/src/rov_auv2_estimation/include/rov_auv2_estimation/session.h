@@ -11,6 +11,7 @@ struct SessionConfig
   AdapterConfig adapter;
   EstimatorConfig estimator;
   Time status_timeout_us = 1500000;
+  Time imu_gap_recovery_us = 2000000; // 以源时间判断两次单帧缺口之间的间隔
   double pressure_variance_m2 = 0.0025;
   Mat3 rotation_frd_dvl = Mat3::Identity();
   bool dvl_enabled = false;
@@ -34,6 +35,10 @@ struct Counters
   std::uint64_t imu_without_lock = 0;
   std::uint64_t stale_imu_packets = 0;
   std::uint64_t imu_interruptions = 0;
+  std::uint64_t imu_interruptions_after_alignment = 0;
+  std::uint64_t imu_short_gaps = 0;
+  Time last_gap_missing_us = 0; // 最近一次获准近似的陀螺覆盖缺口
+  Time last_short_gap_us = 0;   // 缺口后第一帧的源时间，重置后保留
   Check last_imu_fault = Check::Waiting;
   Time last_imu_fault_us = 0;
   std::uint64_t unequal_intervals = 0;
@@ -71,6 +76,7 @@ public:
     return pressure_sources_;
   }
   Estimate estimate(Time now_us);
+  bool imuDegraded() const;
   const Counters &counts() const
   {
     return counts_;
@@ -95,6 +101,8 @@ public:
 private:
   void observeTime(Time now_us);
   void clearHistory(bool reset_filter = true);
+  void noteShortGap(Time stamp_us, Time missing_us);
+  Check interruptImu(Check cause, Time now_us, bool reset_filter = true);
 
   SessionConfig cfg_;
   Px4SampleAdapter adapter_;
@@ -102,6 +110,9 @@ private:
   Counters counts_;
   std::array<PressureDiagnostic, 2> pressure_sources_;
   Time last_receive_us_ = 0;
+  Time last_imu_us_ = 0; // 最新接纳的原始 IMU 源时刻，重复或迟到包不能刷新它
+  Time recovery_start_us_ = 0;
+  bool ever_aligned_ = false; // 一次启动只区分一次初始对齐，重新对齐不能清除运行故障
   Time status_us_ = 0;
   Time water_fault_us_ = 0;
   Time dvl_fault_us_ = 0;

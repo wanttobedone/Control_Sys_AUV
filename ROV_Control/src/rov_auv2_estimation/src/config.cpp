@@ -29,6 +29,7 @@ SessionConfig loadConfig(const std::string &file)
   const auto d = root["dvl"];
   const auto init = root["alignment"];
   const auto noise = root["noise"];
+  const auto tilt = root["tilt"];
   a.gravity_m_s2 = e.gravity_m_s2 = root["gravity_m_s2"].as<double>();
   cfg.status_timeout_us = time["status_timeout_us"].as<Time>();
   a.max_age_us = e.imu_timeout_us = time["max_age_us"].as<Time>();
@@ -36,6 +37,14 @@ SessionConfig loadConfig(const std::string &file)
   a.max_imu_interval_us = e.max_step_us = time["max_imu_interval_us"].as<Time>();
   a.gyro_coverage_tolerance_us = time["gyro_coverage_tolerance_us"].as<Time>();
   a.accel_coverage_tolerance_us = time["accel_coverage_tolerance_us"].as<Time>();
+  // 旧的单次试验 YAML 没有这两项，回放时继续严格拒绝缺帧。
+  // 只对缺少字段使用默认值，显式写错类型必须在启动时报错。
+  a.imu_short_gap_period_us =
+      time["imu_short_gap_period_us"] ? time["imu_short_gap_period_us"].as<Time>() : 0;
+  if (time["imu_gap_recovery_us"])
+  {
+    cfg.imu_gap_recovery_us = time["imu_gap_recovery_us"].as<Time>();
+  }
   e.history_us = time["history_us"].as<Time>();
   e.alignment_samples = init["samples"].as<int>();
   e.alignment_duration_us = init["min_duration_us"].as<Time>();
@@ -56,6 +65,19 @@ SessionConfig loadConfig(const std::string &file)
   e.depth_nis_gate = p["nis_gate"].as<double>();
   e.pressure_arm_frd_m = vector3(p["arm_frd_m"]);
   e.depth_timeout_us = p["timeout_us"].as<Time>();
+  // 保留旧录包配置的行为。只有新版 YAML 显式声明后才参与两项更新。
+  e.depth_recovery_us = p["recovery_us"] ? p["recovery_us"].as<Time>() : 0;
+  e.tilt_enabled = false;
+  if (tilt)
+  {
+    e.tilt_enabled = tilt["enabled"].as<bool>();
+    e.tilt_still_us = tilt["still_us"].as<Time>();
+    e.tilt_interval_us = tilt["interval_us"].as<Time>();
+    e.tilt_gyro_limit_rad_s = tilt["gyro_limit_rad_s"].as<double>();
+    e.tilt_accel_tolerance_m_s2 = tilt["accel_tolerance_m_s2"].as<double>();
+    e.tilt_variance_m2_s4 = tilt["variance_m2_s4"].as<double>();
+    e.tilt_nis_gate = tilt["nis_gate"].as<double>();
+  }
   cfg.dvl_enabled = d["enabled"].as<bool>();
   e.dvl_arm_frd_m = vector3(d["arm_frd_m"]);
   e.dvl_nis_gate = d["nis_gate"].as<double>();

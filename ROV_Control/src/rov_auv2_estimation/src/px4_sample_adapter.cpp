@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace rov_auv2
 {
@@ -46,6 +47,8 @@ const char *reason(Check value)
     return "clipped";
   case Check::Gap:
     return "integration_gap";
+  case Check::ImuTimeout:
+    return "imu_timeout";
   case Check::Recalibrated:
     return "calibration_changed";
   case Check::Unconfigured:
@@ -88,6 +91,16 @@ Px4SampleAdapter::Px4SampleAdapter(const AdapterConfig &config) : cfg_(config)
   {
     throw std::invalid_argument("采样时效、积分时长和覆盖容差不合法");
   }
+  // 正常覆盖带与缺一个周期的判定带必须分开。先比较上界，避免对异常大值做乘法。
+  const Time period = cfg_.imu_short_gap_period_us;
+  const Time tolerance = cfg_.gyro_coverage_tolerance_us;
+  if (period < 0 ||
+      (period > 0 && (period > cfg_.max_imu_interval_us / 2 || tolerance >= period ||
+                      2 * tolerance >= period || cfg_.accel_coverage_tolerance_us >= period)))
+  {
+    throw std::invalid_argument("imu_short_gap_period_us=" + std::to_string(period) +
+                                " 与最大间隔或陀螺、加计覆盖容差不相容");
+  }
 }
 
 void Px4SampleAdapter::clearImu()
@@ -97,13 +110,53 @@ void Px4SampleAdapter::clearImu()
   accel_.clear();
 }
 
-ImuBatch Px4SampleAdapter::decodeImu(const RawImu &r, Time received_us)
+// 返回 0 表示实测积分已覆盖，正数为候选缺口长度（μs），空值要求中断。
+// 例如相邻源时刻差 9 ms，若陀螺已积分 9 ms 就完整，若只积了 4.5 ms 才有缺口。
+std::optional<Time> Px4SampleAdapter::classifyCoverage(const RawImu &last,
+                                                       const RawImu &current) const
+{
+  const Time gyro_step = current.stamp_us - last.stamp_us;
+  const Time accel_end = current.stamp_us + current.accel_relative_us;
+  const Time last_accel_end = last.stamp_us + last.accel_relative_us;
+  const Time accel_step = accel_end - last_accel_end;
+  if (gyro_step <= 0 || gyro_step > cfg_.max_imu_interval_us || accel_step <= 0 ||
+      accel_step > cfg_.max_imu_interval_us ||
+      center2(accel_end, current.accel_dt_us) <= center2(last_accel_end, last.accel_dt_us) ||
+      center2(current.stamp_us, current.gyro_dt_us) <= center2(last.stamp_us, last.gyro_dt_us))
+  {
+    return std::nullopt;
+  }
+
+  const Time gyro_gap = gyro_step - current.gyro_dt_us;
+  const Time accel_gap = accel_step - current.accel_dt_us;
+  const Time tolerance = cfg_.gyro_coverage_tolerance_us;
+  if (std::abs(gyro_gap) <= tolerance && std::abs(accel_gap) <= cfg_.accel_coverage_tolerance_us)
+  {
+    return 0;
+  }
+
+  // 单帧缺失只产生正残差。前后必须都是本艇的短积分，加计也应缺同一段。
+  // 不放宽普通帧容差，以免把负向重叠、单传感器异常或多个短周期算成一帧。
+  const Time period = cfg_.imu_short_gap_period_us;
+  if (period == 0 || std::abs(gyro_gap - period) > tolerance ||
+      std::abs(Time(last.gyro_dt_us) - period) > tolerance ||
+      std::abs(Time(current.gyro_dt_us) - period) > tolerance ||
+      accel_gap <= cfg_.accel_coverage_tolerance_us ||
+      std::abs(accel_gap - gyro_gap) > cfg_.accel_coverage_tolerance_us)
+  {
+    return std::nullopt;
+  }
+  return gyro_gap;
+}
+
+ImuBatch Px4SampleAdapter::decodeImu(const RawImu &r, Time received_us, bool allow_short_gap)
 {
   ImuBatch out;
   auto reject = [&](Check why)
   {
     out.check = why;
     out.discontinuity = true;
+    out.missing_us = 0;
     clearImu();
     return out;
   };
@@ -143,18 +196,13 @@ ImuBatch Px4SampleAdapter::decodeImu(const RawImu &r, Time received_us)
     {
       return reject(Check::Recalibrated);
     }
-    const Time gyro_step = r.stamp_us - last.stamp_us;
-    const auto &a = accel_.back();
-    const Time accel_step = accel_us - a.end_us;
-    // 分别检查两个积分窗口。绝不把当前均值跨越长缺口补积分。
-    if (gyro_step > cfg_.max_imu_interval_us || accel_step > cfg_.max_imu_interval_us ||
-        std::abs(gyro_step - r.gyro_dt_us) > cfg_.gyro_coverage_tolerance_us ||
-        std::abs(accel_step - r.accel_dt_us) > cfg_.accel_coverage_tolerance_us ||
-        accel_step <= 0 || center2(accel_us, r.accel_dt_us) <= center2(a.end_us, a.span_us) ||
-        center2(r.stamp_us, r.gyro_dt_us) <= center2(last.stamp_us, last.gyro_dt_us))
+    const auto missing = classifyCoverage(last, r);
+    if (!missing || (*missing > 0 && !allow_short_gap))
     {
       return reject(Check::Gap);
     }
+    // 不改时间戳和实测积分长度。ESKF 只在得到真实样本后按相邻源时刻差推进。
+    out.missing_us = *missing;
   }
 
   previous_ = r;

@@ -84,6 +84,15 @@ public:
     output_ = create_wall_timer(std::chrono::milliseconds(20), [this]() { publish(); });
     RCLCPP_INFO(get_logger(), "只读估计，状态 %s，水压 ID %u，DVL %s", io::kStatus.c_str(),
                 config_.adapter.water_id, config_.dvl_enabled ? "开" : "关");
+    RCLCPP_INFO(get_logger(), "IMU 陀螺覆盖容差 %lld us，短周期 %lld us，恢复期 %lld us",
+                static_cast<long long>(config_.adapter.gyro_coverage_tolerance_us),
+                static_cast<long long>(config_.adapter.imu_short_gap_period_us),
+                static_cast<long long>(config_.imu_gap_recovery_us));
+    RCLCPP_INFO(get_logger(), "深度连续拒收恢复 %lld us，倾角校正%s，静止 %lld us，间隔 %lld us",
+                static_cast<long long>(config_.estimator.depth_recovery_us),
+                config_.estimator.tilt_enabled ? "开" : "关",
+                static_cast<long long>(config_.estimator.tilt_still_us),
+                static_cast<long long>(config_.estimator.tilt_interval_us));
   }
 
 private:
@@ -178,6 +187,19 @@ private:
     out.imu_rejected = counts.imu_rejected;
     out.stale_imu_packets = counts.stale_imu_packets;
     out.imu_interruptions = counts.imu_interruptions;
+    out.imu_interruptions_after_alignment = counts.imu_interruptions_after_alignment;
+    out.imu_short_gaps = counts.imu_short_gaps;
+    out.last_gap_missing_us = counts.last_gap_missing_us;
+    out.last_short_gap_us = counts.last_short_gap_us;
+    out.imu_degraded = session_.imuDegraded();
+    if (counts.imu_short_gaps != reported_short_gaps_)
+    {
+      reported_short_gaps_ = counts.imu_short_gaps;
+      RCLCPP_WARN(get_logger(), "IMU 单帧近似累计 %llu 次，最近缺口 %lld us，源时刻 %lld us",
+                  static_cast<unsigned long long>(counts.imu_short_gaps),
+                  static_cast<long long>(counts.last_gap_missing_us),
+                  static_cast<long long>(counts.last_short_gap_us));
+    }
     out.last_imu_fault_us = counts.last_imu_fault_us;
     out.last_imu_fault = reason(counts.last_imu_fault);
     out.clock_resets = counts.clock_resets;
@@ -187,6 +209,9 @@ private:
     out.replayed_steps = z.replayed_steps;
     out.depth_accepted = z.diagnostics.accept_depth;
     out.depth_rejected = z.diagnostics.reject_depth;
+    out.depth_reset_count = z.diagnostics.depth_reset_count;
+    out.tilt_accepted = z.diagnostics.accept_tilt;
+    out.tilt_rejected = z.diagnostics.reject_tilt;
     out.dvl_accepted = z.diagnostics.accept_dvl;
     out.dvl_rejected = z.diagnostics.reject_dvl;
     state_->publish(out);
@@ -194,6 +219,7 @@ private:
 
   SessionConfig config_;
   EstimationSession session_;
+  std::uint64_t reported_short_gaps_ = 0;
   bool sources_ok_ = false;
   rclcpp::Subscription<io::Status>::SharedPtr status_;
   rclcpp::Subscription<io::Imu>::SharedPtr imu_;

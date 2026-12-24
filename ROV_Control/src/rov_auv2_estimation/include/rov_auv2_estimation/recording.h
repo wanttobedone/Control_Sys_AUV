@@ -16,6 +16,8 @@ struct Recording
   Time received_us = 0;
   Time first_alignment_us = 0;
   std::uint64_t records = 0;
+  // 逐条检查。曾有效的必需观测一旦失效，或对齐后重置，末帧恢复也不能通过。
+  bool continuity_lost = false;
   bool passed = false;
 };
 

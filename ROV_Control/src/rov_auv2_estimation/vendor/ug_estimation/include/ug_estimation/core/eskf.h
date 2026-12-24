@@ -21,6 +21,17 @@ class Eskf {
   // 绝对时间保持 double；先作差再转 Scalar，避免长时 FP32 丢失 IMU 周期。
   void predictImu(double t, const Vec3& gyro_FRD, const Vec3& accel_FRD);
 
+  // AUV2 本地扩展。按外压源时间判断连续拒收时长，沿用 updateDepth 的恢复公式。
+  // 到时只允许本次观测在再次被 NIS 拒绝时恢复，普通接受仍优先。
+  void prepareDepthRecovery(bool continuous, bool elapsed)
+  {
+    if (!continuous)
+    {
+      diag_.depth_reject_streak = 0;
+    }
+    params_.depth_reset_streak = continuous && elapsed ? 1 : 0;
+  }
+
   // 测量更新，返回是否被接受 (false = NIS 拒绝)
   bool updateDepth(Scalar t, Scalar depth_m, Scalar R);
   // accel 找平：低加速度段用重力方向约束 roll/pitch（yaw 不可观）。

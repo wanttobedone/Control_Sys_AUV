@@ -20,6 +20,16 @@ struct EstimatorConfig
   Time history_us = 300000;
   Time imu_timeout_us = 150000;
   Time depth_timeout_us = 250000;
+  // 只统计已通过设备、时效和总线检查，却被深度创新门限连续拒绝的时间。
+  // 设为 0 时仍做普通深度更新，关闭失锁恢复。
+  Time depth_recovery_us = 1000000;
+  bool tilt_enabled = true;
+  Time tilt_still_us = 200000;   // 持续满足低动态条件后才使用比力观测
+  Time tilt_interval_us = 50000; // 避免将密集的相关比力反复当成独立观测
+  double tilt_gyro_limit_rad_s = 0.05;
+  double tilt_accel_tolerance_m_s2 = 0.50;
+  double tilt_variance_m2_s4 = 0.25;
+  double tilt_nis_gate = 11.345;
   Time dvl_timeout_us = 500000;
   int dvl_lock_samples = 3;
   double depth_nis_gate = 6.635;
@@ -78,6 +88,11 @@ private:
     ug_ekf::Eskf filter;
     Time stamp_us = 0;
     Time depth_us = 0;
+    // 这几个时刻都随快照恢复。迟到水压导致重放时不能提前触发恢复或重复计数。
+    Time pressure_us = 0;       // 最近一次交给滤波器的外压源时刻，含拒收
+    Time rejected_since_us = 0; // 本段首个被创新门限拒绝的时刻
+    Time still_since_us = 0;
+    Time tilt_us = 0; // 最近一次尝试更新倾角的源时刻
     Time dvl_us = 0;
     Time last_lock_us = 0;
     int locked_frames = 0;
@@ -98,6 +113,8 @@ private:
   Check enqueue(Time t, const DepthSample *depth, const DvlSample *dvl);
   bool advance(const ImuSample &imu);
   bool predictTo(Time t, const ImuSample &imu);
+  void applyDepth(const DepthSample &depth);
+  void updateTilt(const ImuSample &imu);
   void applyAt(Time stamp, const Measurements &group, const ImuSample &imu);
   void pruneHistory();
 

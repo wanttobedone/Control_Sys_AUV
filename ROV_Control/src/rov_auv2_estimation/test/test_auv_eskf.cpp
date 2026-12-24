@@ -137,9 +137,185 @@ TEST(Estimator, DepthAtSensorAndOutliers)
   EXPECT_TRUE(std::isnan(b.depth_m));
 }
 
+TEST(Estimator, DepthRecoveryUsesSourceTimeAndKeepsAttitude)
+{
+  auto cfg = settings();
+  cfg.pressure_arm_frd_m.z() = .2;
+  cfg.initial_variance[0] = .8;
+  cfg.initial_variance[1] = .3;
+  AuvEskf f(cfg);
+  alignFlat(f);
+  // 先得到有效的零深度。100 ms 起，感压面报 4.2 m，故障注入只用于验证失锁恢复。
+  // 20 Hz 下第 20 个拒收样本距第一个才 950 ms，第 21 个才满 1 s。
+  for (int i = 10; i <= 220; ++i)
+  {
+    if (i % 10 == 0)
+    {
+      f.onDepth({imu(i).stamp_us, i == 10 ? .2 : 4.2, 1e-4});
+    }
+    ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
+    const auto state = f.estimate(imu(i).stamp_us);
+    EXPECT_EQ(state.diagnostics.depth_reset_count, i < 220 ? 0u : 1u);
+    ASSERT_TRUE(state.attitude_valid);
+    if (i > 60)
+    {
+      EXPECT_FALSE(state.depth_valid);
+    }
+  }
+  const auto recovered = f.estimate(imu(220).stamp_us);
+  EXPECT_EQ(recovered.diagnostics.reject_depth, 21u);
+  EXPECT_EQ(recovered.diagnostics.accept_depth, 1u);
+  EXPECT_EQ(recovered.resets, 0u);
+  EXPECT_DOUBLE_EQ(f.covariance()(2, 2), .8);
+  EXPECT_DOUBLE_EQ(f.covariance()(5, 5), .3);
+  for (int i = 221; i <= 230; ++i)
+  {
+    f.onImu(imu(i));
+  }
+  // 恢复后的第一条正常压力恰好迟到，须在源时刻重放。杆臂只扣一次。
+  ASSERT_EQ(f.onDepth({imu(230).stamp_us, 4.2, 1e-4}), Check::Ok);
+  const auto next = f.estimate(imu(230).stamp_us);
+  ASSERT_TRUE(next.depth_valid);
+  EXPECT_NEAR(next.depth_m, 4.0, 1e-10);
+  EXPECT_NEAR(next.vertical_speed_m_s, 0.0, 1e-10);
+  EXPECT_EQ(next.diagnostics.accept_depth, 2u);
+  EXPECT_EQ(next.diagnostics.depth_reset_count, 1u);
+  EXPECT_GT(next.depth_variance_m2, 0);
+  EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(f.covariance()).info(), Eigen::Success);
+}
+
+TEST(Estimator, DepthRecoveryCannotSpanFaultSilenceOrAcceptedReading)
+{
+  // 每 100 ms 一次水压。先制造两段各不足 1 s 的拒收，运行到末尾。
+  // 源故障、长时间无数据、正常接受都必须打断计时。关闭恢复时再长也不置位。
+  // 最后一组在恰满 1 s 时收到正常压力，必须先尝试正常融合，不能无条件恢复。
+  for (int mode = 0; mode < 5; ++mode)
+  {
+    SCOPED_TRACE(mode);
+    auto cfg = settings();
+    if (mode == 3)
+    {
+      cfg.depth_recovery_us = 0;
+    }
+    AuvEskf f(cfg);
+    alignFlat(f);
+    for (int i = 10; i <= 320; ++i)
+    {
+      if (i % 20 == 0 && !(mode == 1 && i >= 140 && i <= 180))
+      {
+        const Time fault = mode == 0 && i >= 160 ? imu(155).stamp_us : 0;
+        const bool normal = (mode == 2 && i == 160) || (mode == 4 && i == 220);
+        const double depth = normal ? 0 : 10;
+        f.onDepth({imu(i).stamp_us, depth, .0025, fault});
+      }
+      ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
+    }
+    const auto state = f.estimate(imu(320).stamp_us);
+    EXPECT_EQ(state.diagnostics.depth_reset_count, 0u);
+    EXPECT_EQ(state.diagnostics.accept_depth, mode == 2 || mode == 4 ? 1u : 0u);
+    EXPECT_TRUE(state.attitude_valid);
+    EXPECT_FALSE(state.depth_valid);
+  }
+}
+
+TEST(Estimator, TiltCorrectsDriftOnlyAtRest)
+{
+  auto cfg = settings();
+  AuvEskf active(cfg);
+  cfg.tilt_enabled = false;
+  AuvEskf reference(cfg);
+  alignFlat(active);
+  alignFlat(reference);
+  // 模拟两个轴各出现 0.04 rad 的转角积分误差。随后重力方向恢复稳定。
+  for (int i = 10; i <= 250; ++i)
+  {
+    auto sample = imu(i);
+    if (i < 50)
+    {
+      sample.gyro_frd_rad_s = Vec3(.2, -.2, 0);
+    }
+    ASSERT_EQ(active.onImu(sample), Check::Ok);
+    ASSERT_EQ(reference.onImu(sample), Check::Ok);
+    if (i < 90)
+    {
+      EXPECT_EQ(active.estimate(sample.stamp_us).diagnostics.accept_tilt, 0u);
+    }
+  }
+  const auto a = active.estimate(imu(250).stamp_us);
+  const auto b = reference.estimate(imu(250).stamp_us);
+  // 第 90 步首次校正，之后每 10 步一次，共 17 次。
+  EXPECT_EQ(a.diagnostics.accept_tilt, 17u);
+  EXPECT_EQ(b.diagnostics.accept_tilt, 0u);
+  EXPECT_NEAR(b.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), std::sqrt(.0032),
+              1e-8);
+  EXPECT_LT(a.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), .01);
+  EXPECT_FALSE(a.absolute_heading_valid);
+  EXPECT_FALSE(a.xy_valid);
+}
+
+TEST(Estimator, MotionBlocksTiltAndInvalidDirectionIsRejected)
+{
+  AuvEskf f(settings());
+  alignFlat(f);
+  for (int i = 10; i < 200; ++i)
+  {
+    auto sample = imu(i);
+    if (i < 70)
+    {
+      sample.accel_frd_m_s2.z() -= 1.0;
+    }
+    else if (i < 140)
+    {
+      sample.gyro_frd_rad_s.z() = .05;
+    }
+    else
+    {
+      // 模长看似正常，实际比力方向倒置。通过运动筛选也必须被创新门限拒绝。
+      sample.accel_frd_m_s2.z() = 9.81;
+    }
+    f.onImu(sample);
+  }
+  const auto state = f.estimate(imu(199).stamp_us);
+  EXPECT_EQ(state.diagnostics.accept_tilt, 0u);
+  EXPECT_EQ(state.diagnostics.reject_tilt, 2u);
+  EXPECT_TRUE(state.attitude_valid);
+}
+
+TEST(Estimator, OneMissingPeriodWithPressureInsideTheInterval)
+{
+  // 适配层已允许一次正向缺口。两条真实陀螺样本相距 10 ms，后者积分仍为 5 ms。
+  // 让压力采样时刻落在缺少的前半步。压力晚到时，回放必须分段推进相同的总时长。
+  AuvEskf ordered(settings()), delayed(settings());
+  alignFlat(ordered);
+  alignFlat(delayed);
+  const DepthSample depth{imu(11).stamp_us - 8860, 0.016, 0.0025};
+  ASSERT_EQ(ordered.onDepth(depth), Check::Ok);
+  for (int i = 11; i <= 14; ++i)
+  {
+    auto sample = imu(i);
+    sample.gyro_frd_rad_s.y() = 0.25;
+    ASSERT_EQ(ordered.onImu(sample), Check::Ok);
+    ASSERT_EQ(delayed.onImu(sample), Check::Ok);
+  }
+  ASSERT_EQ(delayed.onDepth(depth), Check::Ok);
+  const auto a = ordered.estimate(imu(14).stamp_us);
+  const auto b = delayed.estimate(imu(14).stamp_us);
+  ASSERT_TRUE(a.depth_valid && b.depth_valid);
+  EXPECT_EQ(b.replayed_steps, 4u);
+  EXPECT_EQ(b.diagnostics.accept_depth, 1u);
+  EXPECT_EQ(b.last_depth_us, depth.stamp_us);
+  EXPECT_NEAR(a.depth_m, b.depth_m, 1e-12);
+  EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-12);
+  EXPECT_TRUE(ordered.covariance().isApprox(delayed.covariance(), 1e-12));
+}
+
 TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
 {
-  AuvEskf forward(settings()), late(settings());
+  auto cfg = settings();
+  // 缩短静止观察时间，让重放跨过多次倾角更新，验证静止计时和更新时刻一同回滚。
+  cfg.tilt_still_us = 20000;
+  cfg.tilt_interval_us = 10000;
+  AuvEskf forward(cfg), late(cfg);
   alignFlat(forward);
   alignFlat(late);
   const Time stamp = imu(20).stamp_us + 2500;
@@ -152,7 +328,7 @@ TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
   for (int i = 10; i <= 45; ++i)
   {
     auto s = imu(i);
-    s.gyro_frd_rad_s.y() = .15;
+    s.gyro_frd_rad_s.y() = .015;
     forward.onImu(s);
     late.onImu(s);
   }
@@ -163,6 +339,8 @@ TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
   const auto a = forward.estimate(imu(45).stamp_us);
   const auto b = late.estimate(imu(45).stamp_us);
   EXPECT_GT(b.replayed_steps, 0u);
+  EXPECT_EQ(a.diagnostics.accept_tilt, 16u); // 第 14、16、…、44 步
+  EXPECT_EQ(b.diagnostics.accept_tilt, a.diagnostics.accept_tilt);
   EXPECT_EQ(b.diagnostics.accept_depth, 2u);
   EXPECT_EQ(b.diagnostics.accept_dvl, 1u);
   EXPECT_TRUE(a.velocity_frd_m_s.isApprox(b.velocity_frd_m_s, 1e-10));

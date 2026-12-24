@@ -1,6 +1,8 @@
 #include "rov_auv2_estimation/session.h"
 #include <Eigen/LU>
+#include <algorithm>
 #include <stdexcept>
+#include <string>
 
 namespace rov_auv2
 {
@@ -15,6 +17,12 @@ EstimationSession::EstimationSession(const SessionConfig &cfg)
       std::abs(cfg_.rotation_frd_dvl.determinant() - 1.0) > 1e-8)
   {
     throw std::invalid_argument("上锁超时、压力方差、时基、重力或 DVL 旋转配置错误");
+  }
+  if (cfg_.adapter.imu_short_gap_period_us > 0 &&
+      cfg_.imu_gap_recovery_us <= cfg_.adapter.max_imu_interval_us)
+  {
+    throw std::invalid_argument("imu_gap_recovery_us=" + std::to_string(cfg_.imu_gap_recovery_us) +
+                                " 必须大于 max_imu_interval_us，避免连续近似");
   }
   if (!cfg_.adapter.water_id)
   {
@@ -33,6 +41,8 @@ void EstimationSession::clearHistory(bool reset_filter)
     estimator_.reset();
   }
   adapter_ = Px4SampleAdapter(cfg_.adapter);
+  last_imu_us_ = 0;
+  recovery_start_us_ = 0;
   water_fault_us_ = 0;
   dvl_fault_us_ = 0;
   air_id_ = 0;
@@ -56,6 +66,41 @@ bool EstimationSession::locked(Time now) const
          status_us_ - now <= cfg_.adapter.max_clock_lead_us;
 }
 
+bool EstimationSession::imuDegraded() const
+{
+  // 只靠收到的新数据结束恢复期。接收端空等两秒不能把旧估计变回正常。
+  return recovery_start_us_ > 0 && last_imu_us_ - recovery_start_us_ < cfg_.imu_gap_recovery_us;
+}
+
+void EstimationSession::noteShortGap(Time stamp_us, Time missing_us)
+{
+  // 每对原始样本只记一次。加计插值可能延后一步，迟到的外压还会重放这一步。
+  // 因此只在本层接纳缺口时计数，不在数学核心的预测或重放中计数。
+  recovery_start_us_ = stamp_us;
+  ++counts_.imu_short_gaps;
+  counts_.last_short_gap_us = stamp_us;
+  counts_.last_gap_missing_us = missing_us;
+}
+
+Check EstimationSession::interruptImu(Check cause, Time now, bool reset_filter)
+{
+  counts_.last_imu_fault = cause;
+  counts_.last_imu_fault_us = now;
+  // 断流后可能又收到整批过期帧。逐帧报告拒绝，直到新数据到来只重置一次。
+  if (!imu_interrupted_)
+  {
+    ++counts_.imu_interruptions;
+    if (ever_aligned_)
+    {
+      ++counts_.imu_interruptions_after_alignment;
+    }
+    clearHistory(reset_filter);
+    imu_interrupted_ = true;
+  }
+  imu_check_ = cause;
+  return cause;
+}
+
 void EstimationSession::observeTime(Time now)
 {
   // 由接收时钟判断整段时间回退。仅消息源乱序走各自的迟到处理。
@@ -66,9 +111,20 @@ void EstimationSession::observeTime(Time now)
     disarmed_ = false;
     ++counts_.clock_resets;
   }
+  else if (last_imu_us_ > 0 && now - last_imu_us_ > cfg_.estimator.imu_timeout_us)
+  {
+    // 节点定时发布和其他传感器回调均经过此处，无须等待下一帧 IMU 才发现静默。
+    // 回放期间所有话题可能同时静默，恢复时须同时检查上锁时效，不能漏记 IMU 超时。
+    interruptImu(Check::ImuTimeout, now);
+    disarmed_ = locked(now);
+  }
   else if (disarmed_ && !locked(now))
   {
-    clearHistory();
+    // 若之前的定时回调已因断流重置，仍清空这期间收到的压力等缓存。
+    // 同一段断流只重置一次，积压的过期 IMU 也不能再算一次新故障。
+    const bool interrupted = imu_interrupted_;
+    clearHistory(!interrupted);
+    imu_interrupted_ = interrupted;
     disarmed_ = false;
   }
   last_receive_us_ = now;
@@ -121,7 +177,11 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
     ++counts_.imu_without_lock;
     return imu_check_ = Check::Waiting;
   }
-  const auto batch = adapter_.decodeImu(imu, now);
+  // 对齐期只用连续实测。恢复间隔按两个缺口后的源时刻计算，串口排队不改判据。
+  const bool recovered =
+      recovery_start_us_ == 0 || (imu.stamp_us >= recovery_start_us_ &&
+                                  imu.stamp_us - recovery_start_us_ >= cfg_.imu_gap_recovery_us);
+  const auto batch = adapter_.decodeImu(imu, now, estimator_.aligned() && recovered);
   if (batch.discontinuity)
   {
     ++counts_.imu_rejected;
@@ -129,24 +189,18 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
     {
       ++counts_.stale_imu_packets;
     }
-    counts_.last_imu_fault = batch.check;
-    counts_.last_imu_fault_us = now;
-    // 同一次时钟跳变可能使整批排队消息一起过期。逐帧计拒绝，只在首帧中断一次。
-    if (!imu_interrupted_)
-    {
-      ++counts_.imu_interruptions;
-      clearHistory();
-      imu_interrupted_ = true;
-    }
-    return imu_check_ = batch.check;
+    return interruptImu(batch.check, now);
   }
   if (batch.check == Check::Late)
   {
     ++counts_.imu_rejected;
+    return imu_check_ = batch.check;
   }
-  else
+  imu_interrupted_ = false;
+  last_imu_us_ = imu.stamp_us;
+  if (batch.missing_us > 0)
   {
-    imu_interrupted_ = false;
+    noteShortGap(imu.stamp_us, batch.missing_us);
   }
   imu_check_ = batch.check;
   for (const auto &step : batch.samples)
@@ -155,16 +209,11 @@ Check EstimationSession::onImu(const RawImu &imu, Time now)
     imu_check_ = estimator_.onImu(step);
     if (imu_check_ == Check::Gap || imu_check_ == Check::Invalid)
     {
-      const auto last = imu_check_;
       ++counts_.imu_rejected;
-      ++counts_.imu_interruptions;
-      counts_.last_imu_fault = last;
-      counts_.last_imu_fault_us = now;
       // onImu 已重置数学核心，这里只清理外部会话。
-      clearHistory(false);
-      imu_interrupted_ = true;
-      return imu_check_ = last;
+      return interruptImu(imu_check_, now, false);
     }
+    ever_aligned_ = ever_aligned_ || estimator_.aligned();
   }
   return imu_check_;
 }
@@ -197,7 +246,7 @@ Check EstimationSession::onPressure(const RawBaro &raw, Time now)
   {
     return pressure_check_ = Check::Waiting;
   }
-  const auto result = adapter_.decodePressure(raw, now, cfg_.pressure_variance_m2);
+  auto result = adapter_.decodePressure(raw, now, cfg_.pressure_variance_m2);
   // 保存两个实例各自最近一条原始读数。诊断不参与选源，不给滤波器提供备用数据。
   if (raw.instance >= 0 && raw.instance < 2)
   {
@@ -224,6 +273,8 @@ Check EstimationSession::onPressure(const RawBaro &raw, Time now)
     ++counts_.pressure_rejected;
     return pressure_check_ = result.check;
   }
+  // 把故障边界随这帧一起保存。不能在迟到样本重放时使用未来的故障时刻。
+  result.sample->source_fault_us = water_fault_us_;
   pressure_check_ = estimator_.onDepth(*result.sample);
   if (pressure_check_ == Check::Ok)
   {
@@ -270,7 +321,10 @@ Estimate EstimationSession::estimate(Time now)
 {
   observeTime(now);
   const bool authorized = locked(now);
-  Estimate out = estimator_.estimate(authorized ? now : 0);
+  // 刚通过适配器时效检查的 IMU 允许比接收时钟略快（本艇上限 2 ms）。
+  // 用不早于该帧的时刻查询估计，避免同一帧在输出时被误判为来自未来。
+  // 不修改源时刻或接收时钟。上锁、空气源检查和断流判定仍使用实际接收时刻。
+  Estimate out = estimator_.estimate(authorized ? std::max(now, last_imu_us_) : 0);
   if (!adapter_.airValid(now) || out.last_depth_us <= water_fault_us_)
   {
     out.depth_valid = false;

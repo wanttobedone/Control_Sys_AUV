@@ -51,9 +51,11 @@ void reportPressure(const EstimationSession &session)
   std::cout << ']';
 }
 
-void report(EstimationSession &session, const SessionConfig &cfg, const Estimate &z,
-            std::uint64_t records, Time now, Time aligned)
+void report(const Recording &result, const SessionConfig &cfg)
 {
+  const auto &session = result.session;
+  const auto &z = result.end;
+  const Time now = result.received_us;
   const auto &c = session.counts();
   // ZYX 俯仰、横滚角仅用于阅读静止回放的量级。没有绝对航向时不报告北向角。
   const Mat3 R = z.q_local_frd.toRotationMatrix();
@@ -61,7 +63,7 @@ void report(EstimationSession &session, const SessionConfig &cfg, const Estimate
   const double roll = z.attitude_valid ? deg * std::atan2(R(2, 1), R(2, 2)) : kInvalid;
   const double pitch =
       z.attitude_valid ? -deg * std::asin(std::clamp(R(2, 0), -1.0, 1.0)) : kInvalid;
-  std::cout << std::boolalpha << "{\"records\":" << records
+  std::cout << std::boolalpha << "{\"records\":" << result.records
             << ",\"status_version\":" << io::Status::MESSAGE_VERSION
             << ",\"status_packets\":" << c.status_packets
             << ",\"armed_reports\":" << c.armed_reports
@@ -72,8 +74,15 @@ void report(EstimationSession &session, const SessionConfig &cfg, const Estimate
             << reason(session.imuCheck()) << "\""
             << ",\"stale_imu_packets\":" << c.stale_imu_packets
             << ",\"imu_interruptions\":" << c.imu_interruptions
+            << ",\"imu_interruptions_after_alignment\":" << c.imu_interruptions_after_alignment
+            << ",\"imu_short_gaps\":" << c.imu_short_gaps
+            << ",\"last_gap_missing_us\":" << c.last_gap_missing_us
+            << ",\"last_short_gap_us\":" << c.last_short_gap_us
+            << ",\"imu_degraded\":" << session.imuDegraded()
+            << ",\"continuity_lost\":" << result.continuity_lost << ",\"passed\":" << result.passed
             << ",\"last_imu_fault_us\":" << c.last_imu_fault_us << ",\"last_imu_fault\":\""
-            << reason(c.last_imu_fault) << "\"" << ",\"first_alignment_us\":" << aligned
+            << reason(c.last_imu_fault) << "\""
+            << ",\"first_alignment_us\":" << result.first_alignment_us
             << ",\"latest_us\":" << z.stamp_us << ",\"attitude_valid\":" << z.attitude_valid
             << ",\"roll_deg\":" << number(roll) << ",\"pitch_deg\":" << number(pitch)
             << ",\"xy_valid\":" << z.xy_valid
@@ -86,7 +95,10 @@ void report(EstimationSession &session, const SessionConfig &cfg, const Estimate
             << ",\"depth_valid\":" << z.depth_valid << ",\"depth_m\":" << number(z.depth_m)
             << ",\"depth_queued\":" << c.depth_queued
             << ",\"depth_accepted\":" << z.diagnostics.accept_depth
-            << ",\"depth_rejected\":" << z.diagnostics.reject_depth << ",\"dvl_check\":\""
+            << ",\"depth_rejected\":" << z.diagnostics.reject_depth
+            << ",\"depth_reset_count\":" << z.diagnostics.depth_reset_count
+            << ",\"tilt_accepted\":" << z.diagnostics.accept_tilt
+            << ",\"tilt_rejected\":" << z.diagnostics.reject_tilt << ",\"dvl_check\":\""
             << reason(session.dvlCheck()) << "\"" << ",\"velocity_valid\":" << z.velocity_valid
             << ",\"dvl_accepted\":" << z.diagnostics.accept_dvl
             << ",\"dvl_rejected\":" << z.diagnostics.reject_dvl
@@ -98,12 +110,11 @@ void report(EstimationSession &session, const SessionConfig &cfg, const Estimate
 
 int replay(const SessionConfig &cfg, const std::string &path)
 {
-  auto result = readRecording(cfg, path);
-  report(result.session, cfg, result.end, result.records, result.received_us,
-         result.first_alignment_us);
+  const auto result = readRecording(cfg, path);
+  report(result, cfg);
   if (!result.passed)
   {
-    std::cerr << "回放未满足上锁、姿态或所请求观测的有效条件\n";
+    std::cerr << "回放未满足上锁、对齐后连续性或所请求观测的有效条件\n";
     return 2;
   }
   return 0;

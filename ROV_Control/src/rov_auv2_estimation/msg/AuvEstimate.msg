@@ -28,7 +28,15 @@ int64 surface_last_us
 string imu_check
 uint64 imu_rejected
 uint64 stale_imu_packets
+# 本进程累计。首次静止对齐前的中断 = 总中断数 - 对齐后的中断数。
 uint64 imu_interruptions
+uint64 imu_interruptions_after_alignment
+# 已接纳的近似次数，不计入中断。两个时长/时刻均以微秒计，无历史时为 0。
+uint64 imu_short_gaps
+int64 last_gap_missing_us
+int64 last_short_gap_us
+# true 时估计包含近期的单帧近似。false 也必须另查各分项有效位。
+bool imu_degraded
 int64 last_imu_fault_us
 string last_imu_fault
 uint64 clock_resets
@@ -38,5 +46,9 @@ uint64 reset_count
 uint64 replayed_steps
 uint32 depth_accepted
 uint32 depth_rejected
+# 本段滤波诊断，整段重新对齐时清零。深度恢复单列，不计入整机 reset_count。
+uint32 depth_reset_count
+uint32 tilt_accepted
+uint32 tilt_rejected
 uint32 dvl_accepted
 uint32 dvl_rejected

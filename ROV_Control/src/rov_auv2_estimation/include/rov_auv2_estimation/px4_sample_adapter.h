@@ -27,8 +27,9 @@ struct AdapterConfig
   Time max_age_us = 150000;
   Time max_air_age_us = 600000;
   Time max_imu_interval_us = 20000;
-  Time gyro_coverage_tolerance_us = 150;
+  Time gyro_coverage_tolerance_us = 500;
   Time accel_coverage_tolerance_us = 3500;
+  Time imu_short_gap_period_us = 4500; // 本艇短积分周期。设 0 禁用单帧近似。
   Time max_sample_delay_us = 50000;
   Time max_clock_lead_us = 2000;
 };
@@ -76,6 +77,7 @@ struct DepthSample
   Time stamp_us = 0;
   double depth_m = kInvalid; // 感压面相对水面的深度，正向下，未做杆臂补偿
   double variance_m2 = kInvalid;
+  Time source_fault_us = 0; // 最近一次外压或空气选源异常，恢复计时不得跨越它
 };
 
 // A50 厂商协议待实测。上游先给出采样时刻、对底锁定标志和传感器坐标系的有效协方差。
@@ -96,6 +98,7 @@ enum class Check
   Late,
   Clipped,
   Gap,
+  ImuTimeout,
   Recalibrated,
   Unconfigured,
   OtherDevice,
@@ -112,6 +115,8 @@ struct ImuBatch
 {
   Check check = Check::Waiting;
   bool discontinuity = false;
+  // 属于本次收到的原始帧。samples 可能仍在等加计，或先吐出上一帧。
+  Time missing_us = 0;
   std::vector<ImuSample> samples;
 };
 
@@ -126,7 +131,8 @@ class Px4SampleAdapter
 {
 public:
   explicit Px4SampleAdapter(const AdapterConfig &config);
-  ImuBatch decodeImu(const RawImu &raw, Time received_us);
+  // 默认严格检查。只有会话知道静止对齐和恢复期是否结束。
+  ImuBatch decodeImu(const RawImu &raw, Time received_us, bool allow_short_gap = false);
   Check observeAir(std::uint32_t id, Time sample_us, Time received_us);
   bool airValid(Time now_us) const;
 
@@ -149,6 +155,7 @@ private:
     Vec3 value;
   };
   void clearImu();
+  std::optional<Time> classifyCoverage(const RawImu &last, const RawImu &current) const;
   std::optional<DepthSample> depthAtSample(const RawBaro &raw, double variance_m2) const;
   AdapterConfig cfg_;
   std::optional<RawImu> previous_;

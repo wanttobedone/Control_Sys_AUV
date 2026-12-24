@@ -8,8 +8,13 @@ timing:
   max_age_us: 150000
   max_clock_lead_us: 2000
   max_imu_interval_us: 20000
-  gyro_coverage_tolerance_us: 150
+  # 容纳 DDS 同步时钟的亚毫秒变化。完整的长积分按其实际覆盖时间通过。
+  gyro_coverage_tolerance_us: 500
   accel_coverage_tolerance_us: 3500
+  # 仅供已对齐后的低动态台架测试。设周期为 0 时，任何越限都重新对齐。
+  imu_short_gap_period_us: 4500
+  # 单帧近似后标记降级。两秒内再遇缺口则重置，不连续近似。
+  imu_gap_recovery_us: 2000000
   history_us: 300000
 alignment:
   samples: 300
@@ -20,6 +25,15 @@ alignment:
   relative_yaw_rad: 0.0
   # 每组三轴的初始方差。顺序为位置、速度、右姿态误差、陀螺零偏、加计零偏。
   variances: [1.0, 0.25, 0.01, 0.0001, 0.04]
+tilt:
+  # 运行中用重力方向校正倾角。静止时长和观测间隔为本艇试验初值。
+  enabled: true
+  still_us: 200000
+  interval_us: 50000
+  gyro_limit_rad_s: 0.05
+  accel_tolerance_m_s2: 0.50
+  variance_m2_s4: 0.25
+  nis_gate: 11.345
 noise:
   # 连续白噪声和偏置随机游走密度，SI 单位除以 sqrt(Hz)。
   gyro: 0.001
@@ -36,6 +50,8 @@ pressure:
   density_kg_m3: 1000.0
   # 固定参考气压 101300 Pa（AdapterConfig::kSurfacePa），不在启动或断流时归零。
   timeout_us: 250000
+  # 合格外压连续被滤波器拒收满 1 s 才恢复垂向状态。0 关闭恢复。
+  recovery_us: 1000000
   arm_frd_m: [0.0, 0.0, 0.0]
   variance_m2: 0.0025
   nis_gate: 6.635

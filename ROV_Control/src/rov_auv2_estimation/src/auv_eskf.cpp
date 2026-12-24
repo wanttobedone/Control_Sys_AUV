@@ -31,6 +31,17 @@ bool finite(const ug_ekf::Eskf &filter)
 
 AuvEskf::AuvEskf(const EstimatorConfig &config) : cfg_(config)
 {
+  if (cfg_.depth_recovery_us < 0)
+  {
+    throw std::invalid_argument("pressure.recovery_us 必须非负，0 表示禁用");
+  }
+  if (cfg_.tilt_still_us < 0 || cfg_.tilt_interval_us <= 0 ||
+      !positive(cfg_.tilt_gyro_limit_rad_s) || !positive(cfg_.tilt_accel_tolerance_m_s2) ||
+      cfg_.tilt_accel_tolerance_m_s2 >= cfg_.gravity_m_s2 || !positive(cfg_.tilt_variance_m2_s4) ||
+      !positive(cfg_.tilt_nis_gate))
+  {
+    throw std::invalid_argument("tilt 静止时长、更新间隔、角速率、比力门限、方差或 NIS 门限无效");
+  }
   if (cfg_.alignment_duration_us < 0 || cfg_.alignment_duration_us > 60000000 ||
       cfg_.alignment_samples < 2 || cfg_.alignment_samples > 100000 ||
       !positive(cfg_.gravity_m_s2) || !positive(cfg_.alignment_gyro_limit_rad_s) ||
@@ -122,7 +133,10 @@ Check AuvEskf::align(const ImuSample &imu)
   p.r_pressure_FRD = cfg_.pressure_arm_frd_m;
   p.dt_max = double(cfg_.max_step_us) * 1e-6 + 1e-10;
   p.nis_gate_depth = cfg_.depth_nis_gate;
-  p.depth_reset_streak = 0; // 连续异常不允许用最后一次坏压力重置高度
+  p.nis_gate_tilt = cfg_.tilt_nis_gate;
+  // 深度失锁时恢复的是位置、速度的初始方差。核心不会从下面的协方差矩阵反推它们。
+  p.p0_pos = cfg_.initial_variance[0];
+  p.p0_vel = cfg_.initial_variance[1];
   p.noise = cfg_.noise;
   ug_ekf::Mat15 covariance = ug_ekf::Mat15::Zero();
   for (int i = 0; i < 5; ++i)
@@ -202,13 +216,80 @@ bool AuvEskf::predictTo(Time t, const ImuSample &imu)
   return latest_.filter.diag().reset_count == previous_resets && finite(latest_.filter);
 }
 
+void AuvEskf::applyDepth(const DepthSample &depth)
+{
+  // 在源时间轴上判断是否连续。中途缺水压、总线故障或空气源切换都要重新计时。
+  // 不能用帧数折算时间，例如 200 Hz 的 70 帧只有 0.35 s。
+  const Time stamp = depth.stamp_us;
+  const bool continuous = latest_.rejected_since_us > depth.source_fault_us &&
+                          stamp > latest_.pressure_us &&
+                          stamp - latest_.pressure_us <= cfg_.depth_timeout_us;
+  if (!continuous)
+  {
+    latest_.rejected_since_us = 0;
+  }
+  const bool elapsed = cfg_.depth_recovery_us > 0 && continuous &&
+                       stamp - latest_.rejected_since_us >= cfg_.depth_recovery_us;
+  auto &filter = latest_.filter;
+  filter.prepareDepthRecovery(continuous, elapsed);
+  latest_.pressure_us = stamp;
+  const auto resets = filter.diag().depth_reset_count;
+  const double seconds = double(stamp - epoch_us_) * 1e-6;
+  if (filter.updateDepth(seconds, depth.depth_m, depth.variance_m2))
+  {
+    latest_.depth_us = stamp;
+    latest_.rejected_since_us = 0;
+  }
+  else if (filter.diag().depth_reset_count != resets)
+  {
+    // 当前压力超门限，但核心已用它恢复垂向位置、速度和协方差。
+    // 该帧仍然算拒收。下一帧正常融合才重新声明深度有效，不重置姿态。
+    latest_.depth_us = 0;
+    latest_.rejected_since_us = 0;
+  }
+  else if (latest_.rejected_since_us == 0)
+  {
+    latest_.rejected_since_us = stamp;
+  }
+}
+
+void AuvEskf::updateTilt(const ImuSample &imu)
+{
+  if (!cfg_.tilt_enabled)
+  {
+    return;
+  }
+  // FRD 下静止比力指向上方。不能把加速度计的读数直接解释成水平姿态。
+  // 角速率大或比力模长明显偏离 g 时只做惯导预测，运动结束后重新观察静止时间。
+  const double magnitude_error = std::abs(imu.accel_frd_m_s2.norm() - cfg_.gravity_m_s2);
+  if (magnitude_error >= cfg_.tilt_accel_tolerance_m_s2 ||
+      imu.gyro_frd_rad_s.norm() >= cfg_.tilt_gyro_limit_rad_s)
+  {
+    latest_.still_since_us = 0;
+    return;
+  }
+  if (latest_.still_since_us == 0)
+  {
+    latest_.still_since_us = imu.stamp_us;
+  }
+  if (imu.stamp_us - latest_.still_since_us < cfg_.tilt_still_us ||
+      (latest_.tilt_us > 0 && imu.stamp_us - latest_.tilt_us < cfg_.tilt_interval_us))
+  {
+    return;
+  }
+  // 直接使用原始比力，核心观测模型中已包含加计零偏。重力无法提供绝对航向。
+  latest_.tilt_us = imu.stamp_us;
+  const double seconds = double(imu.stamp_us - epoch_us_) * 1e-6;
+  latest_.filter.updateAccelTilt(seconds, imu.accel_frd_m_s2, cfg_.tilt_variance_m2_s4);
+}
+
 void AuvEskf::applyAt(Time stamp, const Measurements &z, const ImuSample &imu)
 {
   const double seconds = double(stamp - epoch_us_) * 1e-6;
   // 同一时刻固定先深度、后速度。压力杆臂在核心的预测深度和 H 中处理且只处理一次。
-  if (z.depth && latest_.filter.updateDepth(seconds, z.depth->depth_m, z.depth->variance_m2))
+  if (z.depth)
   {
-    latest_.depth_us = stamp;
+    applyDepth(*z.depth);
   }
   if (!z.dvl)
   {
@@ -258,7 +339,13 @@ bool AuvEskf::advance(const ImuSample &imu)
     }
     applyAt(it->first, it->second, imu);
   }
-  return predictTo(imu.stamp_us, imu) && finite(latest_.filter);
+  if (!predictTo(imu.stamp_us, imu))
+  {
+    return false;
+  }
+  // 同一份比力最多观测一次。不能在上面的水压、DVL 分段预测中重复校正。
+  updateTilt(imu);
+  return finite(latest_.filter);
 }
 
 Check AuvEskf::enqueue(Time t, const DepthSample *depth, const DvlSample *dvl)
@@ -316,7 +403,8 @@ Check AuvEskf::enqueue(Time t, const DepthSample *depth, const DvlSample *dvl)
 
 Check AuvEskf::onDepth(const DepthSample &depth)
 {
-  if (depth.stamp_us <= 0 || !std::isfinite(depth.depth_m) || !positive(depth.variance_m2))
+  if (depth.stamp_us <= 0 || depth.source_fault_us < 0 || !std::isfinite(depth.depth_m) ||
+      !positive(depth.variance_m2))
   {
     return Check::Invalid;
   }

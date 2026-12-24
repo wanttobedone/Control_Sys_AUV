@@ -94,7 +94,9 @@ Recording readRecording(const SessionConfig &cfg, const std::string &path)
   Recording result(cfg);
   auto &session = result.session;
   Time now = 0;
-  Time first_aligned = 0;
+  std::uint64_t resets_at_alignment = 0;
+  bool depth_seen = false;
+  bool velocity_seen = false;
   std::uint64_t records = 0;
   while (reader.has_next())
   {
@@ -126,22 +128,32 @@ Recording readRecording(const SessionConfig &cfg, const std::string &path)
     {
       io::receive(session, decode<io::Bottom>(*m), now);
     }
-    if (!first_aligned)
+    // 按每条记录的接收时刻观察状态。外压和 DVL 可以晚于姿态，
+    // 分别从第一次有效开始检查。后续即使恢复，仍保留中断记录。
+    const auto state = session.estimate(now);
+    if (!result.first_alignment_us && state.attitude_valid)
     {
-      const auto out = session.estimate(now);
-      if (out.attitude_valid)
-      {
-        first_aligned = out.stamp_us;
-      }
+      result.first_alignment_us = state.stamp_us;
+      resets_at_alignment = state.resets;
+    }
+    if (result.first_alignment_us)
+    {
+      const bool lost_attitude = !state.attitude_valid || state.resets != resets_at_alignment;
+      const bool lost_depth = cfg.adapter.water_id && depth_seen && !state.depth_valid;
+      const bool lost_velocity = cfg.dvl_enabled && velocity_seen && !state.velocity_valid;
+      result.continuity_lost |= lost_attitude || lost_depth || lost_velocity;
+      depth_seen |= state.depth_valid;
+      velocity_seen |= state.velocity_valid;
     }
   }
   const auto z = session.estimate(now);
   result.end = z;
   result.records = records;
   result.received_us = now;
-  result.first_alignment_us = first_aligned;
+  result.continuity_lost |= session.counts().imu_interruptions_after_alignment != 0;
   // 外压 ID 为 0 时仍可回放早期的纯 IMU 包。指定了外压源就必须验证末帧深度。
-  result.passed = session.locked(now) && !session.counts().armed_reports && z.attitude_valid &&
+  result.passed = !result.continuity_lost && session.locked(now) &&
+                  !session.counts().armed_reports && z.attitude_valid &&
                   (cfg.adapter.water_id == 0 || z.depth_valid) &&
                   (!cfg.dvl_enabled || z.velocity_valid);
   return result;

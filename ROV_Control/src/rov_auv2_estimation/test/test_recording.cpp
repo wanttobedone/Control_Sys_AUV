@@ -62,7 +62,7 @@ protected:
   }
 
   void writeBag(bool damage_hash = false, bool armed = false, bool wrong_air = false,
-                bool lost = false)
+                bool lost = false, int missing_imu = -1, int wrong_air_end = 2001)
   {
     rosbag2_cpp::Writer w;
     rosbag2_storage::StorageOptions storage;
@@ -100,7 +100,7 @@ protected:
       if (k % 40 == 0)
       {
         io::Air air;
-        air.baro_device_id = wrong_air && k >= 1800 ? 42 : 4028193;
+        air.baro_device_id = wrong_air && k >= 1800 && k < wrong_air_end ? 42 : 4028193;
         air.timestamp = air.timestamp_sample = sample;
         w.write(air, io::kAir, received);
       }
@@ -108,7 +108,14 @@ protected:
       imu.timestamp = sample;
       imu.gyro_integral_dt = imu.accelerometer_integral_dt = 5000;
       imu.accelerometer_m_s2[2] = float(-9.81 + accel);
-      w.write(imu, io::kImu, received);
+      if (k != missing_imu)
+      {
+        // 单独提前一个没有其他同刻观测的接收事件，保持顺序及源时刻不动。
+        // 源时刻领先 300 μs 仍在容差内，逐条检查不能误报运行段失效。
+        const auto imu_received =
+            k == 1511 ? rclcpp::Time((sample - 300) * 1000, RCL_SYSTEM_TIME) : received;
+        w.write(imu, io::kImu, imu_received);
+      }
       if (k % 10 == 0)
       {
         // 此处外压故意占用实例 0。内置气压 101000 Pa 与外压数据分离。
@@ -124,7 +131,8 @@ protected:
               at_probe <= 0 ? 0
                             : (at_probe >= 2 ? 0.1 : 0.05 * (1 - std::cos(frequency * at_probe)));
           baro.temperature = 22.0f;
-          baro.pressure = i == 0 ? float(101300 + 9810 * probe_depth) : 101000.0f;
+          const double step = k >= 1600 ? late_depth_step_m_ : 0;
+          baro.pressure = i == 0 ? float(101300 + 9810 * (probe_depth + step)) : 101000.0f;
           baro.device_id = i == 0 ? 42 : 4028193;
           markExternal(baro, i == 0);
           w.write(baro, io::kPressure[i], received);
@@ -145,6 +153,7 @@ protected:
   }
 
   SessionConfig cfg_;
+  double late_depth_step_m_ = 0;
   std::string path_;
   fs::path owned_;
 };
@@ -182,6 +191,71 @@ TEST_F(RecordTest, KnownDepthAndDvl)
   // 配置了不存在的外压源时，回放必须报告缺失。
   cfg_.adapter.water_id = 43;
   EXPECT_FALSE(readRecording(cfg_, path_).passed);
+}
+
+TEST_F(RecordTest, RecoveryDoesNotHideLossOrDoubleCountTilt)
+{
+  // 8 s 时仅对外压叠加相当于 3 m 的持续阶跃。第 9 s 触发垂向恢复，
+  // 末帧深度应跟上新值。回放仍须报告中途无效，不能按末帧宣布全程通过。
+  late_depth_step_m_ = 3;
+  writeBag();
+  const auto recovered = readRecording(cfg_, path_);
+  EXPECT_FALSE(recovered.passed);
+  EXPECT_TRUE(recovered.continuity_lost);
+  ASSERT_TRUE(recovered.end.attitude_valid);
+  ASSERT_TRUE(recovered.end.depth_valid);
+  EXPECT_NEAR(recovered.end.depth_m, 3.1, .003);
+  EXPECT_EQ(recovered.end.resets, 0u);
+  EXPECT_EQ(recovered.end.diagnostics.depth_reset_count, 1u);
+  // 对齐后约 5 s，前 0.2 s 不校正。延迟的压力和 DVL 不得让同一次更新计数两次。
+  EXPECT_EQ(recovered.end.diagnostics.accept_tilt, 96u);
+  cfg_.estimator.depth_recovery_us = 0;
+  cfg_.estimator.tilt_enabled = false;
+  const auto disabled = readRecording(cfg_, path_);
+  EXPECT_FALSE(disabled.end.depth_valid);
+  EXPECT_EQ(disabled.end.diagnostics.depth_reset_count, 0u);
+  EXPECT_EQ(disabled.end.diagnostics.accept_tilt, 0u);
+}
+
+TEST_F(RecordTest, ShortGapAndDelayedDepthCountOnce)
+{
+  // k=1399 没有 IMU。k=1400 时随后到达的水压采样回推 8860 μs，
+  // 落在这段 10 ms 的前半段。重放真实 IMU 时不能重复计数。
+  writeBag(false, false, false, false, 1399);
+  const auto result = readRecording(cfg_, path_);
+  EXPECT_TRUE(result.passed);
+  EXPECT_FALSE(result.continuity_lost);
+  EXPECT_TRUE(result.end.attitude_valid);
+  EXPECT_TRUE(result.end.depth_valid);
+  EXPECT_TRUE(result.end.velocity_valid);
+  EXPECT_NEAR(result.end.depth_m, 0.1, 0.002);
+  EXPECT_EQ(result.session.counts().imu_steps, 2000u);
+  EXPECT_EQ(result.session.counts().imu_short_gaps, 1u);
+  EXPECT_EQ(result.session.counts().last_gap_missing_us, 5000);
+  EXPECT_EQ(result.session.counts().last_short_gap_us, start + 7000000 - 1000);
+  EXPECT_EQ(result.end.resets, 0u);
+  EXPECT_FALSE(result.session.imuDegraded());
+
+  // 同一个包关闭近似后发生重置。缩短本用例的静止对齐，使结束前足以重新对齐。
+  // 末态虽已恢复，整段验收仍须失败。
+  cfg_.adapter.imu_short_gap_period_us = 0;
+  cfg_.estimator.alignment_duration_us = 500000;
+  const auto strict = readRecording(cfg_, path_);
+  ASSERT_TRUE(strict.end.attitude_valid && strict.end.depth_valid && strict.end.velocity_valid);
+  EXPECT_EQ(strict.session.counts().imu_interruptions_after_alignment, 1u);
+  EXPECT_TRUE(strict.continuity_lost);
+  EXPECT_FALSE(strict.passed);
+}
+
+TEST_F(RecordTest, TransientAirConflictFailsDespiteRecovery)
+{
+  // 空气选源错误持续 200 ms，末段恢复。仅由深度有效位中途撤销就应判失败。
+  writeBag(false, false, true, false, -1, 1840);
+  const auto result = readRecording(cfg_, path_);
+  EXPECT_TRUE(result.end.attitude_valid && result.end.depth_valid && result.end.velocity_valid);
+  EXPECT_EQ(result.end.resets, 0u);
+  EXPECT_TRUE(result.continuity_lost);
+  EXPECT_FALSE(result.passed);
 }
 
 TEST_F(RecordTest, RefuseWrongPressureSchema)
