@@ -700,6 +700,14 @@ TEST(Session, RecoveryAndTiltSettings)
   auto cfg = loadConfig(AUV2_CONFIG);
   auto &p = cfg.estimator;
   EXPECT_EQ(p.depth_recovery_us, 1000000);
+  EXPECT_DOUBLE_EQ(p.recovery_margin_m, .15);
+  EXPECT_DOUBLE_EQ(p.recovery_speed_m_s, 3.);
+  p.recovery_margin_m = kInvalid;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  p.recovery_margin_m = .15;
+  p.recovery_speed_m_s = -1;
+  EXPECT_THROW(EstimationSession{cfg}, std::invalid_argument);
+  p.recovery_speed_m_s = 3.;
   EXPECT_TRUE(p.tilt_enabled);
   EXPECT_EQ(p.tilt_still_us, 200000);
   EXPECT_EQ(p.tilt_interval_us, 50000);

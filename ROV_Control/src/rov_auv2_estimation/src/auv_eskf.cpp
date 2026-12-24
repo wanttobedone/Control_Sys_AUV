@@ -35,6 +35,10 @@ AuvEskf::AuvEskf(const EstimatorConfig &config) : cfg_(config)
   {
     throw std::invalid_argument("pressure.recovery_us 必须非负，0 表示禁用");
   }
+  if (!positive(cfg_.recovery_margin_m) || !positive(cfg_.recovery_speed_m_s))
+  {
+    throw std::invalid_argument("pressure.recovery_margin_m 和 recovery_speed_m_s 必须为有限正数");
+  }
   if (cfg_.tilt_still_us < 0 || cfg_.tilt_interval_us <= 0 ||
       !positive(cfg_.tilt_gyro_limit_rad_s) || !positive(cfg_.tilt_accel_tolerance_m_s2) ||
       cfg_.tilt_accel_tolerance_m_s2 >= cfg_.gravity_m_s2 || !positive(cfg_.tilt_variance_m2_s4) ||
@@ -221,9 +225,13 @@ void AuvEskf::applyDepth(const DepthSample &depth)
   // 在源时间轴上判断是否连续。中途缺水压、总线故障或空气源切换都要重新计时。
   // 不能用帧数折算时间，例如 200 Hz 的 70 帧只有 0.35 s。
   const Time stamp = depth.stamp_us;
-  const bool continuous = latest_.rejected_since_us > depth.source_fault_us &&
-                          stamp > latest_.pressure_us &&
-                          stamp - latest_.pressure_us <= cfg_.depth_timeout_us;
+  const Time interval_us = stamp - latest_.pressure_us;
+  // 两个被拒收的读数也要彼此相容。例如 4 m 和 6 m 每 50 ms 交替，不能凑满一秒。
+  // 这里比较感压面本身，避免姿态预测漂移影响判断。突变后从新段首帧重新计时。
+  const bool continuous = latest_.rejected_since_us > depth.source_fault_us && interval_us > 0 &&
+                          interval_us <= cfg_.depth_timeout_us &&
+                          std::abs(depth.depth_m - latest_.pressure_m) <=
+                              cfg_.recovery_margin_m + cfg_.recovery_speed_m_s * interval_us * 1e-6;
   if (!continuous)
   {
     latest_.rejected_since_us = 0;
@@ -233,6 +241,7 @@ void AuvEskf::applyDepth(const DepthSample &depth)
   auto &filter = latest_.filter;
   filter.prepareDepthRecovery(continuous, elapsed);
   latest_.pressure_us = stamp;
+  latest_.pressure_m = depth.depth_m;
   const auto resets = filter.diag().depth_reset_count;
   const double seconds = double(stamp - epoch_us_) * 1e-6;
   if (filter.updateDepth(seconds, depth.depth_m, depth.variance_m2))

@@ -218,6 +218,66 @@ TEST(Estimator, DepthRecoveryCannotSpanFaultSilenceOrAcceptedReading)
   }
 }
 
+TEST(Estimator, DepthRecoveryNeedsConsistentReadings)
+{
+  // 先正常融合 2 s，再让探头在 4 m 和 6 m 之间每 50 ms 交替。
+  // 各帧都够新且均被拒收，但相邻测量矛盾，不能合在一起触发深度恢复。
+  AuvEskf f(settings());
+  alignFlat(f);
+  for (int i = 10; i <= 1220; ++i)
+  {
+    if (i % 10 == 0)
+    {
+      double depth = 0;
+      if (i > 410)
+      {
+        // 第 1010 步是最后的 4 m，此后稳定在 4 m，满 1 s 才能恢复。
+        depth = i < 1010 && i % 20 == 0 ? 6 : 4;
+      }
+      ASSERT_EQ(f.onDepth({imu(i).stamp_us, depth, 1e-4}), Check::Ok);
+    }
+    ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
+    const auto state = f.estimate(imu(i).stamp_us);
+    ASSERT_TRUE(state.attitude_valid);
+    ASSERT_EQ(state.diagnostics.depth_reset_count, i < 1210 ? 0u : 1u) << i;
+    if (i > 460)
+    {
+      ASSERT_EQ(state.depth_valid, i == 1220) << i;
+    }
+  }
+  EXPECT_NEAR(f.estimate(imu(1220).stamp_us).depth_m, 4., 1e-8);
+}
+
+TEST(Estimator, DepthConsistencyUsesSamplingInterval)
+{
+  // 每步 IMU 间隔 5 ms。第 420 步起外压对应 4 m，过 0.5 s 再跳 0.40 m。
+  // 20 Hz 时允许差 0.30 m，第二次跳变须重新计时。10 Hz 时允许差 0.45 m，
+  // 可沿用原计时。这两个速率都应按源时间累计 1 s，不能按收到的帧数累计。
+  for (int stride : {10, 20})
+  {
+    SCOPED_TRACE(stride);
+    AuvEskf f(settings());
+    alignFlat(f);
+    const int reset_step = (stride == 10 ? 520 : 420) + 200;
+    for (int i = 10; i <= reset_step + stride; ++i)
+    {
+      if (i % stride == 0)
+      {
+        double depth = 0.;
+        if (i >= 420)
+        {
+          depth = i < 520 ? 4. : 4.4;
+        }
+        ASSERT_EQ(f.onDepth({imu(i).stamp_us, depth, 1e-4}), Check::Ok);
+      }
+      ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
+      const auto state = f.estimate(imu(i).stamp_us);
+      ASSERT_EQ(state.diagnostics.depth_reset_count, i < reset_step ? 0u : 1u) << i;
+    }
+    EXPECT_NEAR(f.estimate(imu(reset_step + stride).stamp_us).depth_m, 4.4, 1e-8);
+  }
+}
+
 TEST(Estimator, TiltCorrectsDriftOnlyAtRest)
 {
   auto cfg = settings();

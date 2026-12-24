@@ -23,6 +23,9 @@ struct EstimatorConfig
   // 只统计已通过设备、时效和总线检查，却被深度创新门限连续拒绝的时间。
   // 设为 0 时仍做普通深度更新，关闭失锁恢复。
   Time depth_recovery_us = 1000000;
+  // 只限制连续拒收计时。相邻读数允许的深度差 = 固定余量 + 速度上限 × 采样间隔。
+  double recovery_margin_m = 0.15;
+  double recovery_speed_m_s = 3.0;
   bool tilt_enabled = true;
   Time tilt_still_us = 200000;   // 持续满足低动态条件后才使用比力观测
   Time tilt_interval_us = 50000; // 避免将密集的相关比力反复当成独立观测
@@ -89,8 +92,9 @@ private:
     Time stamp_us = 0;
     Time depth_us = 0;
     // 这几个时刻都随快照恢复。迟到水压导致重放时不能提前触发恢复或重复计数。
-    Time pressure_us = 0;       // 最近一次交给滤波器的外压源时刻，含拒收
-    Time rejected_since_us = 0; // 本段首个被创新门限拒绝的时刻
+    Time pressure_us = 0;         // 最近一次交给滤波器的外压源时刻，含拒收
+    Time rejected_since_us = 0;   // 本段首个被创新门限拒绝的时刻
+    double pressure_m = kInvalid; // 与 pressure_us 同帧的感压面深度，向下为正
     Time still_since_us = 0;
     Time tilt_us = 0; // 最近一次尝试更新倾角的源时刻
     Time dvl_us = 0;

@@ -1037,13 +1037,13 @@ USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍
 **深度恢复。** 实时节点和 MCAP 回放共用以下路径。没有新外压时不能靠定时器自动恢复。
 
 1. `onPressure()` 先核对外压设备、实例、空气源、新鲜度、量纲和错误计数。通过后用固定参考气压换算探头深度，把最近一次外压故障边界带入 `DepthSample`。机内气压不参与水深换算。
-2. [AuvEskf::applyDepth()](../src/rov_auv2_estimation/src/auv_eskf.cpp) 在探头采样时刻调用 `updateDepth()`。从本段首次被新息门限拒绝的样本开始计时。正常接受、外压或选源故障、相邻采样间隔超过 `pressure.timeout_us`（250 ms）会打断连续拒收。重复帧不推进时钟。
+2. [AuvEskf::applyDepth()](../src/rov_auv2_estimation/src/auv_eskf.cpp) 在探头采样时刻调用 `updateDepth()`。从本段首次被新息门限拒绝的样本开始计时。正常接受、外压或选源故障、相邻采样间隔超过 `pressure.timeout_us`（250 ms），或相邻压力读数互相矛盾，都会打断连续拒收。重复帧不推进时钟。两次感压面深度允许的差值为 `pressure.recovery_margin_m`（固定余量 0.15 m）加上 `pressure.recovery_speed_m_s`（速度上限 3 m/s）乘本次源时间间隔（秒）。按 20 Hz 和 10 Hz 采样时，允许差分别为 0.30 m 和 0.45 m。两个值都是台架初值，只影响恢复计时。
 3. 拒收满 `pressure.recovery_us`（默认 1 s，0 关闭），且本帧仍被新息门限拒绝时，沿用数学核心的恢复公式。20 Hz 等间隔下要到第 21 个拒收样本。按当时姿态扣除探头杆臂，重设垂向位置，垂向速度置零，解除这两维的交叉协方差并恢复初始方差。保留姿态、偏置和固定的 101300 Pa。正常观测恰在门限时到达则优先正常融合。
-4. 恢复帧增加 `depth_rejected` 和 `depth_reset_count`，不增加整机 `reset_count`。须再有合格样本正常融合才恢复 `depth_valid`。连续性验收仍记这段失效。持续偏离真值但通过设备和量程检查的压力也可能被采用，恢复计数不表示传感器已校准。投入定深前须验证坏压力、受控轴暂停和恢复后的积分处理。
+4. 恢复帧增加 `depth_rejected` 和 `depth_reset_count`，不增加整机 `reset_count`。须再有合格样本正常融合才恢复 `depth_valid`。连续性验收仍记这段失效。持续偏离真值但通过设备和量程检查的压力也可能被采用，恢复计数不表示传感器已校准。正常更新仍走原有新息门限。长时间拒收后，预测方差增大，错读也可能通过正常更新。定深控制接入前，须核验压力质量，并在深度重置时暂停定深、保留告警、明确积分状态如何处理。
 
 **倾角校正。** [updateTilt()](../src/rov_auv2_estimation/src/auv_eskf.cpp) 在每一整步 IMU 传播及同刻压力、DVL 更新后执行。角速率模长低于 0.05 rad/s、比力模长与重力加速度之差小于 0.50 m/s²，连续 200 ms 后才尝试 `updateAccelTilt()`，相邻尝试至少相隔 50 ms。超过运动门限重新计时，IMU 继续预测。观测为 FRD 比力，核心处理加计偏置，三轴观测方差各 0.25 (m/s²)²，归一化新息平方门限 11.345。重力约束横滚、俯仰，不能给出绝对航向。阈值均为本艇试验初值。持续水平加速可能满足模长条件，须用独立角度基准核查动态误差。
 
-**配置和重放。** [YAML](../src/rov_bringup/config/auv2_estimation.yaml) 默认开启两项。旧文件缺少 `pressure.recovery_us` 或 `tilt` 时各自关闭。压力拒收起点、前一压力时刻、近静止起点和上次倾角更新时刻随滤波状态一起保存。迟到观测从历史快照重算，不能按接收次数重复计数。见 [§18.4 的试验和使用条件](../README.md#auv2-live)。
+**配置和重放。** [YAML](../src/rov_bringup/config/auv2_estimation.yaml) 默认开启两项。旧文件缺少 `pressure.recovery_us` 或 `tilt` 时各自关闭。已配置恢复时，缺少相邻读数检查参数则沿用上述试验初值。压力拒收起点、上一帧压力的时刻与深度、近静止起点和上次倾角更新时刻随滤波状态一起保存。迟到观测从历史快照重算，不能按接收次数重复计数。见 [§18.4 的试验和使用条件](../README.md#auv2-live)。
 
 <a id="auv2-urgc-plan"></a>
 

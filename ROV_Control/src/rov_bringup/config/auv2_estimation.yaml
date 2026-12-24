@@ -52,6 +52,10 @@ pressure:
   timeout_us: 250000
   # 合格外压连续被滤波器拒收满 1 s 才恢复垂向状态。0 关闭恢复。
   recovery_us: 1000000
+  # 仅用于连续拒收的判定。相邻探头读数最多相差 0.15 m + 3 m/s × 采样间隔。
+  # 台架试验初值，20 Hz 下允许 0.30 m。原始水压检查和正常融合仍使用各自门限。
+  recovery_margin_m: 0.15
+  recovery_speed_m_s: 3.0
   arm_frd_m: [0.0, 0.0, 0.0]
   variance_m2: 0.0025
   nis_gate: 6.635

@@ -67,6 +67,15 @@ SessionConfig loadConfig(const std::string &file)
   e.depth_timeout_us = p["timeout_us"].as<Time>();
   // 保留旧录包配置的行为。只有新版 YAML 显式声明后才参与两项更新。
   e.depth_recovery_us = p["recovery_us"] ? p["recovery_us"].as<Time>() : 0;
+  // 第一版按时长恢复的配置没有这两个字段，也要检查相邻压力是否相容。
+  if (p["recovery_margin_m"])
+  {
+    e.recovery_margin_m = p["recovery_margin_m"].as<double>();
+  }
+  if (p["recovery_speed_m_s"])
+  {
+    e.recovery_speed_m_s = p["recovery_speed_m_s"].as<double>();
+  }
   e.tilt_enabled = false;
   if (tilt)
   {
