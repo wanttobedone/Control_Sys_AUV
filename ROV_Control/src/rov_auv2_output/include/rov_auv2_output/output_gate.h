@@ -29,8 +29,19 @@ struct Status
   std::uint64_t mode_us = 0;
 };
 
+// 一次 tick 最多取出一个请求。ACK 只证明命令被接收，锁态和模式还须等后续飞控报告。
+enum class Request
+{
+  None,
+  Offboard,
+  Arm,
+  Disarm
+};
+
 struct Decision
 {
+  Request request = Request::None;
+  bool retry = false; // 只重发普通上锁。首次发送时刻仍是本次回执的下界。
   bool heartbeat = false;
   bool motors = false; // 是否有权发布电机帧。即使有权也必须先经过回中授权。
   bool enabled = false;
@@ -43,13 +54,30 @@ struct Decision
 void validateConfig(const Mapping &map);
 Motors toMotors(const Mapping &map, const std::array<int, 8> &intent);
 
-// 按单一时间线串行调用。每个进程一次接管。终止后必须重新启动，迟到帧不可续控。
+// 按单一时间线串行调用。X 请求上锁，保留连接，正常退出则销毁本轮操纵资格。
 // 该类不引用估计结果，停止路径不等待地面站、ESKF 或传感器融合。
 class OutputGate
 {
 public:
-  explicit OutputGate(Mapping map, TimeMs status_timeout_ms);
+  explicit OutputGate(Mapping map, TimeMs status_timeout_ms, bool dry_run = false);
   void onStatus(const Status &status, TimeMs now);
+  void invalidateStatus(); // 来源失效后需要新报告，不能复用前一个发布者的缓存。
+  void onAck(Request command, bool accepted, TimeMs now);
+  bool resetSession(TimeMs now);
+  Request pending() const
+  {
+    return pending_;
+  }
+  bool streaming() const
+  {
+    return streaming_;
+  }
+  bool draining() const
+  {
+    return neutral_remaining_ != 0 || pending_ == Request::Disarm;
+  }
+  std::string lockState(TimeMs now) const;
+  unsigned heldMs(TimeMs now) const;
   manual::Preview update(const manual::Input &input, TimeMs now);
   void stop(const std::string &reason, TimeMs now);
   Decision tick(TimeMs now);
@@ -60,14 +88,18 @@ public:
   }
   bool enabled() const
   {
-    return enabled_ && in_control_;
+    return enabled_ && in_control_ && stopped_at_ < 0;
   }
 
 private:
   bool fresh(TimeMs now) const;
   void check(TimeMs now);
+  void queue(Request command);
+  void confirm(TimeMs now);
+  void lock(TimeMs now, bool explicit_press);
   Mapping map_;
-  const TimeMs status_timeout_ms_;
+  TimeMs status_timeout_ms_;
+  bool dry_run_;
   manual::ManualGate gate_;
   manual::Preview latest_;
   Status status_;
@@ -79,7 +111,16 @@ private:
   std::string reason_ = "no_session";
   bool streaming_ = false;
   bool in_control_ = false;
-  bool released_ = false;
+  bool released_ = false; // 解锁后至少一次双肩松开、摇杆回中、两扳机归零
+  bool can_hold_ = false;
+  bool arm_sent_ = false;
+  bool lock_sequence_ = false; // 连续的 X 或网页退出只发起一轮普通上锁确认。
+  bool accepted_ = false;
+  TimeMs both_at_ = -1;
+  TimeMs sent_at_ = -1;
+  TimeMs last_sent_at_ = -1;
+  std::int64_t status_before_command_us_ = 0;
+  Request pending_ = Request::None;
   bool enabled_ = false;
   unsigned neutral_remaining_ = 0; // 按实际提交给中间件的帧数递减，避免调度迟到吞掉停止帧
 };

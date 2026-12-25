@@ -1,0 +1,24 @@
+[Unit]
+Description=AUV2 %i (Jetson)
+After=local-fs.target network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=nvidia
+SupplementaryGroups=dialout
+WorkingDirectory=/home/nvidia/Desktop/main/Control_Sys_AUV/ROV_Control
+ExecStart=/bin/bash /home/nvidia/Desktop/main/Control_Sys_AUV/ROV_Control/deploy/auv2/start_auv2.sh %i
+Environment=HOME=/home/nvidia
+Environment=ROS_DOMAIN_ID=0
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=4
+RestartPreventExitStatus=78
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=12
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

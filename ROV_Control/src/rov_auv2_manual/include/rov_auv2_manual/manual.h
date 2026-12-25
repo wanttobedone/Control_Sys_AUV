@@ -24,6 +24,10 @@ enum class Action
 {
   Idle,
   Hold,
+  Steer,    // 新手柄的普通输入。是否放行由独立的 OutputGate 决定。
+  Shoulder, // 单肩键或两次采样之间发生了中断，打断长按计时
+  ArmHold,  // 此刻双肩键都按下。一个报文不能直接让飞控解锁。
+  Disarm,   // X 只撤销驾驶资格，保留执行连接
   Lost,
   Stop
 };
@@ -43,8 +47,8 @@ struct Input
 {
   Source source = Source::Pad;
   Action action = Action::Lost;
-  // XInput 原始正方向为右和上。按千分数传输，顺序为 LX、LY、RX、RY。
-  std::array<int, 4> axes{};
+  // 双杆向右、向上为正。LX、LY、RX、RY 取 ±1000，LT、RT 各取 0..1000。
+  std::array<int, 6> axes{};
 };
 
 struct Preview
@@ -55,7 +59,7 @@ struct Preview
 };
 
 // 每次仅允许回应最新一条请求。语法损坏、越界或使用旧序号时不返回输入。
-// 版本由已选定的服务端入口传入，不由对端报文切换。v2 仅用于双向认证的专用连接。
+// 版本由已选定的服务端入口传入，不由对端报文切换。v3 只走双向认证的执行连接。
 enum class Protocol
 {
   Preview,
@@ -68,7 +72,9 @@ std::string encode(std::uint64_t sequence, const Preview &preview,
                    Protocol protocol = Protocol::Preview);
 
 // 固定 FRD 协议。只按方向和相对幅度预览，不对推力和力矩做标定推断。
-std::array<int, 8> mix(const std::array<int, 4> &axes);
+bool validAxes(const std::array<int, 6> &axes);
+bool neutralAxes(const std::array<int, 6> &axes);
+std::array<int, 8> mix(const std::array<int, 6> &axes);
 
 class ManualGate
 {

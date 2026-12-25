@@ -81,6 +81,15 @@ class SocketTest(unittest.TestCase):
         self.assertEqual(cycle(self.stream, "hold")[0], "active")
         self.assertEqual(cycle(self.stream, "hold", "0 550 0 0")[1], [500]*4 + [0]*4)
 
+    def test_pad_heave_without_bumper_cannot_arm(self):
+        seq = read_poll(self.stream)
+        self.stream.write(f"AUV2/1 {seq} pad steer 0 0 0 0 300 700\n".encode())
+        self.assertEqual(self.stream.readline().decode().strip(),
+                         f"ECHO/1 {seq} active 0 0 0 0 400 400 400 400")
+        seq = read_poll(self.stream)
+        self.stream.write(f"AUV2/1 {seq} pad both 0 0 0 0 0 0\n".encode())
+        self.assertEqual(self.stream.readline(), b"")
+
     def test_duplicate_sequence_closes_link(self):
         seq = read_poll(self.stream)
         self.stream.write(f"AUV2/1 {seq-1} sim idle 0 0 0 0\n".encode("ascii"))

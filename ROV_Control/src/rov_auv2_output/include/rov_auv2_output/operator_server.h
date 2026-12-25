@@ -24,6 +24,8 @@ struct OperatorReply
   std::string reason;
   std::uint64_t published_sequence = 0;
   std::string published_kind = "none";
+  std::string lock_state = "unknown";
+  unsigned held_ms = 0;
 };
 
 // I/O 线程只提交最新一条已认证输入。任何阻塞或异常都不妨碍 ROS 定时器按时撤销意图。
@@ -32,16 +34,19 @@ class OperatorServer
 public:
   using Receive = std::function<OperatorReply(const manual::Input &, std::uint64_t)>;
   using End = std::function<void(const std::string &)>;
-  OperatorServer(Network config, Receive receive, End end);
+  using Begin = std::function<bool()>;
+  OperatorServer(Network config, Receive receive, End end, Begin begin);
   ~OperatorServer();
   OperatorServer(const OperatorServer &) = delete;
   OperatorServer &operator=(const OperatorServer &) = delete;
 
 private:
   void run();
+  void serve();
   Network cfg_;
   Receive receive_;
   End end_;
+  Begin begin_;
   // 证书、监听地址和端口都可用后才完成构造，配置错误同步报告给启动者。
   std::promise<void> ready_;
   bool listening_ = false; // 仅由接收线程读写，区分启动失败与会话断开

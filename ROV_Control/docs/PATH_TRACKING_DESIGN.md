@@ -1,6 +1,6 @@
 # 路径规划与轨迹跟踪：从水平到点到 MPC
 
-八桨先做[地面站手柄开环](#auv2-manual)，首个自动闭环用 Jetson PID。艇端已有独立回显程序，估计器已用[固定参考气压](#auv2-pressure-reference)。笔记本后台和 Jetson 网关已有本机联调版本。前端仍由地面站窗口维护，显式压力标定待接。当前验证见 [README §18](../README.md#auv2-offline)。
+八桨先做[地面站手柄开环](#auv2-manual)，首个自动闭环用 Jetson PID。艇端已有独立回显程序，估计器已用[固定参考气压](#auv2-pressure-reference)。URGC 已接入艇况显示和回显重连，显式压力标定待接。当前验证见 [README §18](../README.md#auv2-offline)，接线与无负载检查见[实桨计划](../README.md#auv2-prop-check)。
 
 以下为 2026-12-03 的 Hippo 仿真进度。三个代码批次已交付；§7.6编译求值补充后，当前用100ms周期、1.5s预测完成可见Gazebo输出闭环：名义末窗2.97mm，限桨首次超期停止、复跑2.64mm。当前运行取舍及实机接续见§7.7，操作与结果见README§17.7。原20Hz/JIT对照保留于§7.6及README§17.6；时序可靠性、同任务PD比较与目标机验证待完成。模型/RK4见§7.3，优化与数值闭环见§7.4，ROS执行管理见§7.5。视觉融合设计见§13.13–13.18；真机自动闭环尚未实现。
 
@@ -875,13 +875,13 @@ C 的地图输入应写明：规划器先收到一张将柱位标为自由的人
 
 <a id="auv2-pid"></a>
 
-#### 八桨手柄开环、首个 PID 闭环与两个工作区（2026-12-24 更新）
+#### 八桨手柄开环、首个 PID 闭环与两个工作区（2026-12-25 更新）
 
 **顺序。** 12 月 18 日已完成[离线适配、ESKF、物理推力分配与测试](../README.md#auv2-offline)，候选 DDS 表已通过生成核对。12 月 22 日用户确定优先打通手柄开环。八路回显已在 MEE 和 Jetson 分别通过本机回环测试。本轮在 MEE 上联调了笔记本客户端、模拟输入、遥测和逐桨执行软件。真实网线、手柄、飞控输出和 PID 仍待验证或开发。PID 是首个自动闭环，受控轴取决于实装推进能力与对应观测的质量。
 
 <a id="auv2-manual"></a>
 
-**给地面站窗口的需求。** 手柄接操作者的笔记本。URGC 显示通过后台核实的艇型、两根摇杆原值、回中、使能、停止、链路状态和 Jetson 回显。操纵与遥测分别建连，不能用地址或手柄回显推断艇型。本窗口负责站端后台，另一个窗口负责前端，见[后端分工和联调次序](#auv2-urgc-plan)。
+**地面站与手柄。** 手柄接操作者的笔记本。URGC 显示通过后台核实的艇型、两根摇杆原值、回中、使能、停止、链路状态和 Jetson 回显。操纵与遥测分别建连，不能用地址或手柄回显推断艇型。主页和手柄页共用同一次回显连接，见[后端分工和联调次序](#auv2-urgc-plan)。
 
 | 用户指定的摇杆与功能 | 回显程序现行方向，实柄手感待核 | 按 FRD 图纸预计的逻辑桨组合，仅作离线核对 |
 |---|---|---|
@@ -889,8 +889,9 @@ C 的地图输入应写明：规划器先收到一张将柱位标为自由的人
 | 左上杆横向，偏航 | 右推为艏向右转 | T1–T4 依次为负、正、负、正 |
 | 右下杆纵向，俯仰 | 前推为艏下俯 | T5–T8 依次为负、负、正、正 |
 | 右下杆横向，横滚 | 右推为右舷下沉 | T5–T8 依次为负、正、负、正 |
+| RT、LT，升沉 | RT 上升，LT 下潜 | T5–T8 各加 `(RT−LT)/1000`，再和俯仰横滚一起限幅 |
 
-这里的正负号按[筒心几何矩阵](#auv2-geometry)定义，只用于验证软件的预期方向。电调正反、电气接线和 PWM 仍要独立测量。首轮建议横移与升沉意图均为零，这不会自动保持深度或姿态。横滚的垂直桨力臂仅 36 mm，俯仰为 277.5 mm，两轴灵敏度要分开定。本轮暂用 LB 使能、X 停止，升沉轴保留。
+这里的正负号来自[筒心几何矩阵](#auv2-geometry)。双杆各用 10% 死区，扳机按行程线性输入。横移不分配，开环没有定深和姿态保持。手柄百分比和牛顿推力之间的关系待标定。垂直桨横滚与俯仰力臂分别为 36 mm 和 277.5 mm，两轴灵敏度待实测。
 
 **控制仓已有的回显协议。** [接收程序](../src/rov_auv2_manual/src/main.cpp)目前限定单客户端，默认仅本机 TCP 17882。网线测试分别用 `--bind`、`--peer` 指定艇端和笔记本的实际地址。来源过滤只用于隔离误接。艇端询问，站端按本轮序号应答，艇端再回显。以下为完整的三行示例，ASCII 空格分隔，逐行用 LF 结束，请求的应答最长 128 字节（含 LF）。不传额外的艇号或跨机时间戳。
 
@@ -900,12 +901,12 @@ AUV2/1 41 sim idle 0 0 0 0
 ECHO/1 41 ready 0 0 0 0 0 0 0 0
 ```
 
-- `AUV2/1` 依次为序号、来源 `pad|sim`、动作 `idle|hold|lost|stop`、LX、LY、RX、RY。四轴向右或向前为正，均为 −1000 至 1000 的整数。按连接固定来源，不预发或重放。来源切换须断开重连。站端提供原始归一化值，短暂松手、停止或掉线也要保留到下一次应答。
-- `ECHO/1` 依次为序号、状态和 T1–T8 八个千分数。[decode、ManualGate 和 mix](../src/rov_auv2_manual/src/manual.cpp)只接受本次请求的有效输入。四轴在 ±100 内且未使能时得到 `ready`，保持回中再发 `hold` 得 `active`，此后才能推杆。未按顺序接入则为 `neutral`。松手 `idle`、失联 `lost`、停止 `stop` 均清零。停止返回 `stopped` 并关闭连接，禁止自动重连。真实输出版本将来必须拒收模拟来源。
+- 默认回显发 `AUV2/1 <序号> pad steer LX LY RX RY LT RT`。摇杆向右或向前为正，扳机从零到 1000。老式回显和模拟仍可用 `idle|hold` 四轴格式。停止和丢失报告四个零。来源在本次连接中固定。
+- `ECHO/1` 返回序号、状态和 T1–T8 八个千分数。[decode、ManualGate 和 mix](../src/rov_auv2_manual/src/manual.cpp)校验来源、字段和范围。六轴回中为 `ready`，离开中位为 `active`。收到 `lost` 清零，`stop` 返回 `stopped` 并关闭连接。后续自动恢复只限普通回显。
 - 联调周期约 50 ms，距上次合格响应达到 150 ms 清零并断开。只收到半帧不续期。超时 `timeout`、错误 `invalid` 或断开 `closed` 可能只在艇端日志出现，站端应标记回显不可用。仅在专用测试链路使用。协议不含标定、任务、执行权限和飞控写入。
 - 单轴死区以外重新展开。T1–T4 与 T5–T8 组内各自等比限幅，左杆斜推不削减右杆幅度。输入 `1000 1000 0 -1000` 在已使能时应回显 `0 1000 0 1000 1000 1000 -1000 -1000`。八路只表示相对意图，不能推断力或 PWM。开环预览无须先取得 XY、深度或航向就绪。
 
-**停止的两段验证。** 地面站松开使能、手柄丢失、显式停止、断网、冻结或重放旧包时，Jetson 要独立撤销意图，停止优先于平滑限速。重新连接后须回中并重新取得操作权，禁止沿用旧指令。先在无输出测试中记录最后新鲜包、停止时刻和原因。远控超时由实测传输间隔与容许停止时间确定，不沿用自主任务的失联等待。另测 Jetson 到 Pixhawk 的指令停止而心跳仍在、整条链路中断两种情况。后续须在动力与执行器隔离下独立核实真实输出、中立与上锁保护，软件回显为零不能代替电调停转验证。
+**停止的两段验证。** 地面站请求上锁、手柄丢失、显式停止、断网、冻结或重放旧包时，Jetson 要独立撤销意图，停止优先于平滑限速。重新连接后须回中并重新取得操作权，禁止沿用旧指令。先在无输出测试中记录最后新鲜包、停止时刻和原因。远控超时由实测传输间隔与容许停止时间确定，不沿用自主任务的失联等待。另测 Jetson 到 Pixhawk 的指令停止而心跳仍在、整条链路中断两种情况。后续须在动力与执行器隔离下独立核实真实输出、中立与上锁保护，软件回显为零不能代替电调停转验证。
 
 **先按现有入口认代码。** `Control_Sys_AUV` 是主仓。[USTROV](../../USTROV/README.md) 是 Git 子模块，含多个 ROS 2 包。`ROV_Control` 是自研工作区，按需调用 USTROV。Hippo 指这里用作参考的 HippoCampus 四桨艇型。USTROV 还含 BlueROV 配置，当前四桨手柄链[沿用 Hippo 的构型与推进器模型](../../USTROV/ustrov_ws/src/ustrov_control/README.md#L3-L37)。
 
@@ -929,7 +930,7 @@ USTROV 的[角速度控制器](../../USTROV/ustrov_ws/src/ustrov_control/src/rat
 
 **换线示例。** 八桨程序按物理桨查 Motor。若 T3 对应 Motor6，则 `motor[2] = 6`，整张表为 1 到 8 的排列。再查 PX4 哪个端口分配到 Motor6。四桨 USTROV 的 `motor_input_indices` 查表方向相反，不直接复制。换端口只处理输出对应关系，移动桨位或改变安装轴向才需重算几何。符号仅补偿一次。示例不代表实艇接线。
 
-**八桨 6C 实机通道（2026-12-22）。** 现场计划使用 [FMU PWM OUT（AUX）](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports)，推进器与[四桨实艇](../README.md#rov-pwm-history)同款、内置电调。用户确认八桨尚未接线。目标是桨号、信号端子、AUX 和 Motor 同号。设 k 为 1 至 8 的纸面桨号，桨 Tk 的正向力按几何表定义。建议 Jetson 数组下标 k−1 对应 Motor k，目标为 AUX k（6C 十针座第 k+1 脚），经独立端子 Sk 到该桨信号输入。1 脚舵机电源隔离，10 脚提供普通共地 PWM 的信号地。几何正方向与电调信号方向分开核验。上锁台架实际读到 `PWM_AUX_FUNC1` 至 `8` 全为 0，`PWM_MAIN_FUNC1` 至 `8` 依次为 101 至 108。当前八个 Motor 功能在 MAIN。新旧构建均支持 8 路普通 PWM。AUX1–4、5–6、7–8 分属 TIM0、TIM1、TIM2 参数组。本次导出三组都设为 400 Hz。AUX 当前上锁设定 1000 µs，MAIN 为 1500 µs。`PWM_MAIN_REV=252` 对应 MAIN 第 3–8 路反向，不能移作新接线方向依据。启用 AUX 前先核对上锁、失联和双向零输入的处理，避免在 MAIN、AUX 上重复分配。供货图的 PWM 脉宽 1–2 ms 未给出中立点、死区、频率或失信号行为。四桨曾使用的 1500 µs 是上锁配置。卖家的「±50 以内」缺少明确的起转判据，不写入混控或执行桥。先在动力与推进器信号隔离的条件下查波形，不把回显中的零直接当成停转脉宽。
+**八桨 6C 实机通道（2026-12-22）。** 现场计划使用 [FMU PWM OUT（AUX）](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports)，推进器与[四桨实艇](../README.md#rov-pwm-history)同款、内置电调。用户确认八桨尚未接线。目标是桨号、信号端子、AUX 和 Motor 同号。设 k 为 1 至 8 的纸面桨号，桨 Tk 的正向力按几何表定义。建议 Jetson 数组下标 k−1 对应 Motor k，目标为 AUX k（6C 十针座第 k+1 脚），经独立端子 Sk 到该桨信号输入。1 脚舵机电源隔离，10 脚提供普通共地 PWM 的信号地。几何正方向与电调信号方向分开核验。上锁台架实际读到 `PWM_AUX_FUNC1` 至 `8` 全为 0，`PWM_MAIN_FUNC1` 至 `8` 依次为 101 至 108。当日八个 Motor 功能在 MAIN。12 月 25 日的迁移与线束核对见[隔离台架记录](../README.md#auv2-bench-settings)。新旧构建均支持 8 路普通 PWM。AUX1–4、5–6、7–8 分属 TIM0、TIM1、TIM2 参数组。本次导出三组都设为 400 Hz。AUX 当日上锁设定 1000 µs，MAIN 为 1500 µs。`PWM_MAIN_REV=252` 对应 MAIN 第 3–8 路反向，不能移作新接线方向依据。启用 AUX 前先核对上锁、失联和双向零输入的处理，避免在 MAIN、AUX 上重复分配。供货图的 PWM 脉宽 1–2 ms 未给出中立点、死区、频率或失信号行为。四桨曾使用的 1500 µs 是上锁配置。卖家的「±50 以内」缺少明确的起转判据，不写入混控或执行桥。先在动力与推进器信号隔离的条件下查波形，不把回显中的零直接当成停转脉宽。
 
 **启动与验证。** `rov_bringup/launch/auv2_estimate.launch` 一条命令启动串口 Agent 和只读估计，用法见 [README §18.4](../README.md#auv2-live)。手柄开环之后，自动控制拟用 `auv2_pid.launch` 加载 `auv2_pid.yaml` 和 `auv2_thrusters.yaml`。首轮 PID 拟只记录计算结果，不发布执行指令。当前开环程序不请求模式和解锁，PX4 保留状态检查。每艇只允许一个节点发布逐桨命令。[四桨默认混控](../../USTROV/ustrov_ws/src/ustrov_control/config/actuator_mixer/ustrov_default.yaml)后四行全零，八桨分配启用时不启动该混控，也不套用包含它的整套四桨入口。
 
@@ -997,13 +998,15 @@ Pixhawk 负责传感器采集和时间戳、执行器输出、上锁与失效保
 
 <a id="auv2-imu-gaps"></a>
 
-**IMU 单帧近似（2026-12-24，对齐后启用，实包验证限上锁低动态，Jetson 待复测）。** 目标是减少孤立缺口引起的数秒失效。以下数值见[默认配置](../src/rov_bringup/config/auv2_estimation.yaml)。
+**IMU 单帧近似（2026-12-24，对齐后启用，实包验证限上锁低动态）。** 目标是减少孤立缺口引起的数秒失效。以下数值见[默认配置](../src/rov_bringup/config/auv2_estimation.yaml)。
 
 1. `loadConfig()` 读入参考周期 4500 μs，缺该字段或设为 0 则关闭近似。`classifyCoverage()` 要求两路结束时刻和积分中点各自递增，间隔不超过 20 ms。覆盖差为相邻结束时刻之差减本帧积分时长。陀螺和加计的绝对差分别不超过 500、3500 μs 时按实测处理，包括完整的 9 ms 积分。
 2. 单帧候选要求陀螺覆盖差、前后两帧陀螺积分时长都在 4000–5000 μs，加计覆盖差大于 3500 μs 且与陀螺相差不超过 3500 μs。超容差重叠、仅一路缺测和连续多帧缺失都中断。
 3. [会话](../src/rov_auv2_estimation/src/session.cpp)的 `onImu()` 只在已对齐且不在恢复期时接受候选。加计仍等真实右端点。`predictTo()` 用缺口后实测帧均值近似这一步，按源时刻推进，不造帧。`noteShortGap()` 每个原始缺口计一次，迟到压力重放不重复计数。
 4. `imuDegraded()` 用缺口后首帧源时间起算，接纳的源时间走满 2 s 后恢复。对齐前缺帧、恢复期再缺或超限均重置。`observeTime()` 发现 IMU 超过 150 ms 未更新时调用 `interruptImu()`，同一段静默只记一次。上锁状态过期将撤销初始化和弱纠偏许可，已运行的传播继续。
 5. 节点 `publish()` 和回放 `report()` 分列近似、降级与中断。[第 4 步](../README.md#auv2-live)分开验收启动和运行，末帧恢复不抹去运行中失效。订阅端需重编译。
+
+另核[时效拒收与时钟偏移](../README.md#auv2-clock-check)。500 µs 限制的是相邻积分的覆盖差，不能处理源时刻超前。
 
 <a id="auv2-pressure-reference"></a>
 
@@ -1051,14 +1054,14 @@ USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍
 
 <a id="auv2-urgc-plan"></a>
 
-#### Windows 手柄、URGC、Jetson 和八桨输出（2026-12-24 本机联调）
+#### Windows 手柄、URGC、Jetson 和八桨输出（2026-12-25 本机模拟联调）
 
-**连接方式。** 笔记本主动连接 Jetson。有线网卡使用同一子网的不同地址。手柄插笔记本，URGC 后台负责采样和 TCP，网页只读后台状态。Jetson 的 ROS 2 走本机共享内存，Micro XRCE-DDS Agent 经 TELEM2 连 Pixhawk。笔记本无需安装 ROS 2。[构建和启动见 README §18.6](../README.md#auv2-wired)。
+**连接方式。** 笔记本主动连接 Jetson。有线网卡使用同一子网的不同地址。手柄插笔记本，URGC 后台负责采样和 TCP。网页读取本机后台状态，并可确认连接和退出动力，不下发杆量。Jetson 的 ROS 2 走本机共享内存，Micro XRCE-DDS Agent 经 TELEM2 连 Pixhawk。笔记本无需安装 ROS 2。[构建和启动见 README §18.6](../README.md#auv2-wired)。
 
 | Jetson 服务 | 数据方向和权限 | 实现 |
 |---|---|---|
 | TCP 8810 | 只读遥测。仅允许指定对端和一个连接，收到客户端数据就断开 | [bridge_node.cpp](../src/rov_auv2_gateway/src/bridge_node.cpp) |
-| TCP 17882 | 四轴输入和八路意图。只允许回显，支持模拟和真实手柄 | [manual.cpp](../src/rov_auv2_manual/src/manual.cpp) |
+| TCP 17882 | 双杆与扳机和八路意图。只允许回显，支持模拟和真实手柄 | [manual.cpp](../src/rov_auv2_manual/src/manual.cpp) |
 | TCP 17883 | 独立的空跑或执行进程。仅允许匹配证书、艇号、启动标识和模式的手柄会话 | [operator_server.cpp](../src/rov_auv2_output/src/operator_server.cpp) |
 
 **艇况和设备身份。** [Summary](../src/rov_auv2_gateway/src/telemetry.cpp) 的 `onEstimate()` 订阅 `/auv2/state/eskf/estimate`。`updateSample()` 按源时刻判定年龄，相同采样时间不续期。失效立即撤值。发布者冲突或时钟回退清全组。仅估计器重置时清姿态、深度和压力，保留仍然新鲜的锁态和计数。深度单独恢复时只撤深度。`buildTelemetry()` 与 `publishFrame()` 每 50 ms 发一行 UTF-8 JSON。半帧必须发完或断开，不把后续帧拼进半帧。拥塞超过 150 ms 时断开。
@@ -1070,23 +1073,35 @@ USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍
 - `auv_depth` 为向下为正的估计深度和垂速，使用最近一次接受的外压时刻。没有可信水平位置时不画轨迹。
 - `auv_pressure` 只取符合设备号和选源检查的外压，单列原始 Pa、固定参考 Pa 和错误计数。内置空气源不能充当外压。
 
-**站端怎样接收。** 同级的 `Underwater-Glider/station` 中，`groundstation/app.py` 在启动时选择一个艇型。AUV2 模式隔离 H7 订阅和控制服务。`auv2_link.py` 核对身份、启动标识、来源、序号和样本结构，调用 `StateStore.publish_auv2()` 一次替换四组样本。每次连接分配新的设备会话号。遥测断开后可以自动重连，操纵会话结束后只能人工重开。旧回显不能挂到新会话。
+**站端怎样接收。** 同级的 `Underwater-Glider/station` 中，`groundstation/app.py` 在启动时选择一个艇型。AUV2 模式隔离 H7 订阅和控制服务。`auv2_link.py` 核对身份、启动标识、来源、序号和样本结构，调用 `StateStore.publish_auv2()` 一次替换四组样本。每次连接分配新的设备会话号。遥测和普通手柄回显可以自动重连。动力会话结束后必须人工重开。旧回显不能挂到新会话。
 
-`gamepad_control.py` 采集固定 XInput 槽位，`auv2_manual.py` 的 `PadReader` 读取四轴、LB、X 和丢失事件。超过 100 ms 的手柄采样不再使用。松开 LB 撤销推力，回中后再按住才能操纵。X 请求停止。失去手柄或两次询问间松开又重按会报告 `lost`。纯回显允许重新回中，执行会话终止。关闭网页不结束后台，停止要看 X 的回执或停止后台进程。
+**网页和输入。** 双击笔记本的 `URGC-AUV2.cmd`，`GamepadService.poll_once()` 读固定槽位。双杆各轴范围为 −1000 到 1000，LT 和 RT 各为 0 到 1000。两扳机分别检查归零。短按 X、丢失手柄和双肩保持中断由采样事件计数保留。样本达到 100 ms 拒收。网页从本机采样画手柄，八台推进器只画艇端对同一序号返回的混控量。
 
-`ManualClient._exchange()` 仅响应逐帧询问。`snapshot()` 按设备会话、操纵会话和十进制序号配对，超过 150 ms 撤掉普通回显。艇况过期或退出时优先请求停止。没有收到同序号确认时按停止待确认处理。TCP 17882 使用上节协议，永远没有执行权限。
+1. `Auv2Link._receive()` 确认艇号、启动标识和新鲜艇况，自动启动 17882 六轴回显。`sim` 保留人工重连，不能切入动力。
+2. 两个按钮共用 `togglePower()`。点「连接动力」并确认后，本机同源网页通过 `/api/v1/auv2/power` 只提交本次艇况号和回显编号。后台 `connect_power()` 复查身份、手柄、回中和证书，结束旧回显。禁止网页选择端口、下发轴值、解锁或在刷新后主动恢复动力。
+3. `ManualClient._run()` 在 TLS 握手前后复核艇况、双杆、肩键和扳机。TCP 17883 按 TLS 1.3 双向证书验证身份，再核对 `BOAT/3 <艇号> <boot_id> dry|live`。本轮只发一次 `TAKE/3 <新操纵号>`。证书、艇号、启动标识、模式不符则结束。发起页的 `keepPowerOnSnapshot()` 仅在收到同一艇况、同一轮操纵的有效推送后续期，两次至少相隔 500 ms。切换标签不退出，计时器不发送保活。有效推送间隔达到 1 s 就请求退出，页面完全挂起时还有后台的 2 s 超时。关页、断流和会话变化都不能自动恢复。艇端另有 150 ms 输入检查。
+4. `ManualClient._exchange()` 每次只响应一个 `POLL/3 <序号>`，应答为 `AUV2/3 <序号> pad <动作> LX LY RX RY LT RT`。动作有 `steer`、`shoulder`、`both`、`disarm`、`lost`、`stop`。艇端拒收模拟来源、旧版本、重复序号和缺失扳机。
+5. `ECHO/3` 返回序号、混控状态和八个千分数，随后附 `enabled|blocked`、原因、最近已提交给 ROS 的输入序号、`none|zero|drive`、实际锁态与双肩计时毫秒数。空跑为 `0 none`。回执超龄 150 ms 时撤下显示。已发布序号小于当前询问序号，仍需独立测量引脚和电调。
 
-**单独的执行服务。** TCP 17883 使用 TLS 1.3 双向证书。握手为 `BOAT/2 <艇号> <boot_id> dry|live` 和 `TAKE/2 <新会话号>`。随后 `POLL/2`、`AUV2/2`、`ECHO/2` 沿用四轴顺序和千分数，只收 `pad`。先开执行端，再开站端。站端先等指定的手柄上线、松开 LB 且四轴回中，再建立操纵连接。等待期间按 X 取消本次接管，艇况仍可查看。探测端口、未完成握手或未通过身份校验不会建立会话。收到第一份合法 `TAKE/2` 后关闭监听，终止后禁止重连复用。回显的八个请求值之后附 `enabled|blocked`、原因、最近一次提交给 ROS 的输入序号、`none|zero|drive`。前一帧已经提交时，它的序号小于当前响应序号。空跑始终为 `0 none`。这些记录只能核对软件发出了什么，桨是否停转要另测。
+**解锁与停机。** [OperatorServer](../src/rov_auv2_output/src/operator_server.cpp) 同时只接一个操作者。[OutputGate](../src/rov_auv2_output/src/output_gate.cpp) 的输入、飞控状态、ACK 和定时器由 [OutputNode](../src/rov_auv2_output/src/output_node.cpp) 串行处理。输出与估计是否对齐分开判断。
 
-[OutputGate](../src/rov_auv2_output/src/output_gate.cpp) 和 [OutputNode](../src/rov_auv2_output/src/output_node.cpp) 共用以下顺序。
+- 开机只等待。认证后，确认新鲜上锁、无保护、双肩与扳机松开且双杆回中，才以 20 ms 周期预送 `direct_actuator` 心跳和八路零量。计时取 Jetson 单调时钟。每帧都要保持双肩同时按住、杆量回中且扳机为零，满 2 s 且已预送至少 1.1 s，才可请求切换 Offboard。已在该模式时可直接请求解锁。
+- `queue()` 排队，`tick()` 取出，`sendRequest()` 通过 `vehicle_command_v1` 发送。`onAck()` 匹配 `vehicle_command_ack_v2` 的命令号、系统、组件和时间，`onStatus()` 读取 `vehicle_status_v5`。切模式与解锁各限一次普通请求。`confirm()` 需在 2 s 内收到接受回执及命令后的对应状态，次序不限。拒绝或超时即终止。
+- 解锁确认后，先松开双肩，双杆回中，扳机归零。之后正常操纵无需按住 LB。按肩键会撤销非零量，必须再次松开并回中。混控按水平组、垂直组分别等比限幅。[MEE 执行参数表](../src/rov_bringup/config/auv2_output.yaml)随 Git 同步。`toMotors()` 按物理桨序把八路归一化请求分别乘 `sign` 和 `limit`，写入 `motor` 指定的八个槽位。T2、T4、T6、T7 在这里单次取反，页面回显仍按 CAD 正推力显示。双向掩码为 255，余下槽位填 NaN。
+- X 优先清零并请求普通上锁，保留连接和已有心跳。通过证书和 `TAKE/3` 认证以后，若由别处解锁，X、网页退出以及手柄丢失、断网或输入超时均请求普通上锁，不继承出力权限。即便首条 `POLL/3` 没有收到应答也适用。预送时若发现未由本轮申请的解锁，结束会话并请求上锁。网页退出先等上锁，再发 `stop` 断开。待命和回显不干预飞控。飞控自行上锁时结束操纵，禁止自动解锁。
+- 上锁请求每隔 500 ms 最多重发一次，总窗口 2 s。上锁接受回执与新上锁状态齐全即可确认。回执缺失或拒绝后，只有收到源时刻至少晚于首次上锁请求 500 ms 的新鲜上锁状态才可恢复。重发不刷新首次请求时刻。未确认上锁或未收到退出回执，网页保留告警。普通上锁可能被飞控拒绝，没有强制请求。
+- 手柄丢失、输入或输出停顿达到 150 ms、飞控状态超时、模式或解锁周期变化、重名发布者及读端失配均撤销权限。中立尾帧和普通上锁分开判断。已提交 ARM 后即使退出 Offboard 也尝试上锁，只有仍控制输出时才补发中立。程序强杀、失电和串口断链依靠飞控自身保护。每次重连须经网页确认、证书验证以及新的上锁和回中检查，才能重新预送。串口 Agent 换源会终止原操纵并清空旧报告。默认状态时限为 750 ms，未来时间上限仍为 2 ms，需在艇上核对时间偏差。
+- [上电待命](../README.md#auv2-jetson-services)区分估计、回显、执行三个服务。启动脚本在有线地址就绪且非回环 IPv4 地址集稳定约 10 秒后放行。估计器单独异常会重启，串口仍由同一 Agent 持有。停止执行服务时留出约两秒处理普通上锁，通过 `PartOf=` 与 `After=` 安排它在估计服务停止或重启时先于串口退出。
 
-1. `validateConfig()` 要求给出八个桨对应的 Motor 编号、方向和限幅。没有默认实艇接线表。只做手柄的无量纲开环混控，不套用 Hippo 推力曲线或物理推力分配器。
-2. 核对唯一的 `vehicle_status_v5` 源、系统号、时间和飞控状态。执行侧的 `output/preview.readers_matched` 反映电机和心跳两个 DDS 发布端是否都有匹配订阅，空跑时为假。测试要等模拟接收器完成匹配再开始。取得新鲜上锁报告、操作者松 LB 并回中后，按 20 ms 周期预送八路中立和 `direct_actuator` 心跳。不得提前解锁。程序不发送 `VehicleCommand`。取得控制时还要求非零的 `armed_time` 和 `nav_state_timestamp`。持续比较这两个标识，任一变化即终止旧会话，避免在两帧间重新解锁或重入 Offboard 后继续先前的杆量。实装提交的 [Commander](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/Commander.cpp#L2627) 在切换时更新对应时刻，[DDS 序列化](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/Tools/msg/templates/ucdr/msg.h.em#L141-L152)只对 `timestamp` 和 `timestamp_sample` 调整偏移，两个标识不与 Jetson 时钟比较。仍须等下一份状态到达才能发现切换。
-3. 预送至少 1.1 s，随后由外部操作者完成模式和解锁。收到已解锁 Offboard 后再次要求松开、回中、回中按住，再推杆。`toMotors()` 依次做物理桨号重排、符号和幅度缩放。Motor1–8 双向位为 0xff，未使用的四个槽写 NaN。状态估计有效位不会授予执行权限。
-4. 网络与定时输出分线程。输入或发布循环停顿达到 150 ms、状态过期（默认 750 ms）、来源或输出冲突、丢失接收端、手柄丢失、操作者停止时撤销许可。失去模式、飞控上锁或进入失效保护后不争用输出。仍在接管时，故障后停止心跳并争取提交五帧中立。按实际提交次数计，延迟恢复的线程不会跳过这五帧。普通退出信号也走停止路径。第五次中立提交写入艇端日志，最后一条网络回执可能更早发出。进程被强杀、Jetson 断电和串口断线须靠飞控保护。
-5. 默认仅安装 `auv2_output_dry`，只发本地 `output/preview`。测试专用程序只在非零域向 `/auv2_test/in/` 发布，不安装。实体程序 `auv2_output_px4` 需要独立编译和运行许可。与回显服务和网关分离，任何模拟输入都不能切成实艇执行。
+<a id="auv2-px4-readback"></a>
 
-**实艇之前的检查。** 本次没有更改飞控。对照实装 [672f8660e0 参数表](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/commander_params.yaml#L214-L253)和[失联处理](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/failsafe/failsafe.cpp#L302-L349)，逐机回读 `COM_OF_LOSS_T` 和 `COM_OBL_RC_ACT`。前者决定等待多久，后者决定采取什么动作。源码中 7 表示上锁，默认 0 为位置模式。实际值和动作须另核。在推进器动力与信号断开的台架上核对 MAIN/AUX 功能、双向位以及[电机数值转换](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/mixer_module/functions/FunctionMotors.hpp#L55-L122)。需要示波器核对上锁、零指令、NaN、心跳停止、进程退出和串口失联时的输出。未核实前保持实体程序关闭。
+**6C 参数怎样影响手柄和估计（2026-12-24 至 25 日）。** [本艇实读值和检查顺序](../README.md#auv2-6c-readback)对应 PX4 `672f8660e0`。25 日已在这台 6C 上完成[同号 AUX 分配、双向和失联配置](../README.md#auv2-bench-settings)。八路范围读回 1100–1900 µs，零请求理论值和上锁设定均为 1500 µs。清除 X/Y 旧安装偏角后，[飞控静置姿态](../README.md#auv2-level)接近水平。以下用 24 日改前参数解释风险。脉宽按源码推算，尚未在引脚上测量。
+
+1. **零请求和上锁分开验。** [PWM 驱动](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/drivers/pwm_out/PWMOut.cpp#L149-L162)关闭未分配功能的通道。若仅把 Motor1–8 迁至 AUX，[直通消息](../src/rov_auv2_output/src/output_node.cpp)将前八位标成可逆。[电机转换](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/mixer_module/functions/FunctionMotors.hpp#L80-L122)保留有符号零值，[输出换算](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/mixer_module/mixer_module.cpp#L540-L567)按 MIN 和 MAX 插值得 1500 µs。Motor 不使用舵机的 CENT。上锁、无效电机值走 DIS，即 1000 µs。飞控若触发终止输出，[FAIL 为 −1 时取功能默认值](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/mixer_module/mixer_module.cpp#L684-L701)，电机默认值为无效，仍走 DIS。上锁值和工作零点不同，[启动过渡](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/mixer_module/mixer_module.cpp#L573-L651)也要单独测。正常退出 Offboard 不一定进入终止输出。
+2. **切换命令来源可能改变零点。** [PX4 原生分配器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/control_allocator/ControlAllocator.cpp#L750-L778)把 `CA_R_REV` 和运行中的可逆掩码合并。若某位未置位，输入零会被换算到单向起点，负值被置为无效。输出端的 REV 只反转方向。当前八桨的 Jetson 直通与 PX4 接管后的两条路径都要核，尤其不能用四旋翼的分配几何控制水下艇。
+3. **失联动作需要量到最后。** [本版参数定义](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/commander_params.yaml#L214-L253)中，`COM_OF_LOSS_T=1` 表示等待 1 秒，`COM_OBL_RC_ACT=0` 请求位置模式。若不可用，[飞控进一步检查高度和增稳模式](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/failsafe/failsafe.cpp#L778-L818)，还要检查手动输入。URGC 发给 Jetson 的四轴数据不直接充当 PX4 遥控器。预期模式不可用时可能[继续降级](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/failsafe/framework.cpp#L554-L637)。枚举 7 为上锁。24 日保留原值。25 日用户选择在隔离台架将这项改为 7，验证期间保持推进器动力和信号断开。实艇采用前还要评估断推后的浮沉及回收条件。
+   - [Offboard 检查](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/HealthAndArmingChecks/checks/offboardCheck.cpp#L40-L52)以最后一条 `offboard_control_mode.timestamp` 判断新鲜度。失联且当前模式要求该信号时，若选择 [Disarm，会直接返回上锁动作](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/failsafe/failsafe.cpp#L782-L791)。本机另有 `COM_FAIL_ACT_T=5` 秒，[通用延迟逻辑](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/failsafe/framework.cpp#L502-L514)明确排除 Disarm，故此处不再加 5 秒。台架分别记录笔记本最后一包、Jetson 最后一帧有效心跳、飞控上锁、AUX 回中和实际停桨的时刻。如果只有笔记本断网而心跳仍在，飞控这项超时不会因断网直接触发。
+4. **安装补偿已经在 IMU 数据里。** [飞控读取安装角](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/sensor_calibration/Utilities.cpp#L198-L218)，按[安装旋转顺序](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/sensor_calibration/Accelerometer.cpp#L146-L152)和[加速度计校正](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/lib/sensor_calibration/Accelerometer.hpp#L85-L91)处理采样。[VehicleIMU](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/sensors/vehicle_imu/VehicleIMU.cpp#L565-L571)发布修正后的速度增量，[选源模块](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/sensors/voted_sensors_update.cpp#L208-L222)将其除以积分时长，送入 `sensor_combined`。本机基础旋转和 Z 偏角都为零。对水平静止时向上的比力，先绕 X 转 −4.208213°，再绕 Y 转 −8.308871°，得到的方向已经倾斜。按同一旋转的逆变换核对独立水平尺读数，不能把截图残差直接写进飞控。
 
 #### 共用的数据和需要区分的能力
 

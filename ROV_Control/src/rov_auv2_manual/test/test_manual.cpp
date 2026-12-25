@@ -18,6 +18,39 @@ TEST(Mix, DiagramDirections)
   EXPECT_EQ(mix({0, -1000, 0, 0}), (Eight{-1000, -1000, -1000, -1000, 0, 0, 0, 0}));
 }
 
+TEST(Mix, LinearTriggersRespectTravelAndVerticalSaturation)
+{
+  // 每个扳机独立归一化，5% 行程也应响应。两边都压住时不可判定回中。
+  for (int rt = 0; rt <= 1000; rt += 50)
+  {
+    const auto up = mix({0, 0, 0, 0, 0, rt});
+    const auto down = mix({0, 0, 0, 0, rt, 0});
+    for (std::size_t i = 4; i < 8; ++i)
+    {
+      EXPECT_EQ(up[i], rt);
+      EXPECT_EQ(down[i], -rt);
+    }
+  }
+  EXPECT_EQ(mix({0, 0, 0, 0, 300, 700}), (Eight{0, 0, 0, 0, 400, 400, 400, 400}));
+  EXPECT_FALSE(neutralAxes({0, 0, 0, 0, 500, 500}));
+  // 垂直组原始请求为 (0,2,0,2)，等比缩放后水平组仍保留半行程。
+  EXPECT_EQ(mix({0, 550, 1000, 0, 0, 1000}), (Eight{500, 500, 500, 500, 0, 1000, 0, 1000}));
+  EXPECT_EQ(mix({0, 1000, 0, 0, -1, 1000}), Eight{});
+}
+
+TEST(Protocol, SixInputsCannotUpgradeEchoOrReuseAnOldOperator)
+{
+  EXPECT_TRUE(decode("AUV2/1 1 pad steer 0 0 0 0 1 800", 1));
+  EXPECT_FALSE(decode("AUV2/1 1 pad both 0 0 0 0 0 0", 1));
+  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 0 0", 1));
+  const auto control = Protocol::Operator;
+  EXPECT_TRUE(decode("AUV2/3 1 pad both 0 0 0 0 0 0", 1, control));
+  EXPECT_FALSE(decode("AUV2/2 1 pad hold 0 0 0 0", 1, control));
+  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0", 1, control));
+  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 -1 1000", 1, control));
+  EXPECT_FALSE(decode("AUV2/3 1 sim both 0 0 0 0 0 0", 1, control));
+}
+
 TEST(Mix, ScaleEachBankIndependentlyAndKeepZero)
 {
   EXPECT_EQ(mix({-100, 99, 100, -99}), Eight{});

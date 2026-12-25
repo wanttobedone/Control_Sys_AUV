@@ -1,0 +1,32 @@
+# AUV2 执行端唯一参数表。由 MEE 维护，Jetson 的 start_auv2.sh 直接读取仓库中的本文件。
+# 只匹配名为 auv2_output 的节点，兼容实艇根命名空间、空跑和隔离测试命名空间。
+/**/auv2_output:
+  ros__parameters:
+    # T1…T8 按 CAD 的物理正推力编号。motor[i] 是对应的 PX4 Motor 号，从 1 开始。
+    # 同号接线，AUX 不再软件反相（PWM_AUX_REV=0）。换线、换桨或更换飞控后须重核。
+    #        T1  T2  T3  T4  T5  T6  T7  T8
+    motor: [ 1,  2,  3,  4,  5,  6,  7,  8 ]
+    sign:  [ 1, -1,  1, -1,  1, -1, -1,  1 ]
+    # 2026-12-25，QGC 单路 PWM > 1500 µs 时按出风的反方向推断艇体受力。
+    # T2、T4、T6、T7 只在 toMotors() 补偿一次。尚待水中核对，不据此推断桨叶手性。
+    # 八路归一化上限，按 T 编号。0.0 表示未定，现有校验会拒绝启动。
+    # 逐路实测后填 (0,1] 内的浮点数，不能把商品推力或空跑算例当成实测值。
+    limit: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+    # 本艇有线网络和身份。下列证书仅记录 Jetson 路径，证书和私钥不进仓库。
+    bind: "192.168.58.2"
+    peer: "192.168.58.1"
+    port: 17883
+    vehicle_id: "auv2-lab"
+    operator_id: "operator-lab"
+    system_id: 1
+    status_timeout_ms: 750
+    ca: "/etc/auv2/certs/ca.pem"
+    certificate: "/etc/auv2/certs/auv2-lab.pem"
+    key: "/etc/auv2/certs/auv2-lab.key"
+
+    # 只记录本艇本轮验收。不同飞控不能继承旧结果，未核项保持 false。
+    mapping_verified: false
+    neutral_verified: false
+    loss_verified: false
+    allow_output: false

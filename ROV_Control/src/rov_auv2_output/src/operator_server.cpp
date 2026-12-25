@@ -162,9 +162,9 @@ void handshake(SSL *tls, const Network &cfg)
   {
     throw std::runtime_error("missing_boot_id");
   }
-  sendLine(tls, "BOAT/2 " + cfg.vehicle + " " + boot + (cfg.live ? " live\n" : " dry\n"), deadline);
+  sendLine(tls, "BOAT/3 " + cfg.vehicle + " " + boot + (cfg.live ? " live\n" : " dry\n"), deadline);
   const auto take = readLine(tls, deadline);
-  if (!std::regex_match(take, std::regex("TAKE/2 [0-9a-f]{32}")))
+  if (!std::regex_match(take, std::regex("TAKE/3 [0-9a-f]{32}")))
   {
     throw std::runtime_error("invalid_session");
   }
@@ -172,8 +172,9 @@ void handshake(SSL *tls, const Network &cfg)
 }
 } // namespace
 
-OperatorServer::OperatorServer(Network cfg, Receive receive, End end)
-    : cfg_(std::move(cfg)), receive_(std::move(receive)), end_(std::move(end))
+OperatorServer::OperatorServer(Network cfg, Receive receive, End end, Begin begin)
+    : cfg_(std::move(cfg)), receive_(std::move(receive)), end_(std::move(end)),
+      begin_(std::move(begin))
 {
   worker_ = std::thread(
       [this]()
@@ -181,7 +182,6 @@ OperatorServer::OperatorServer(Network cfg, Receive receive, End end)
         try
         {
           run();
-          end_("session_closed");
         }
         catch (const std::exception &e)
         {
@@ -216,6 +216,29 @@ OperatorServer::~OperatorServer()
 
 void OperatorServer::run()
 {
+  // 每轮接管结束后，下一次必须重新认证。不得沿用旧序号或把排队连接当作新授权。
+  while (!stopping_)
+  {
+    try
+    {
+      serve();
+      end_("session_closed");
+    }
+    catch (const std::exception &e)
+    {
+      if (!listening_)
+      {
+        throw;
+      }
+      end_(e.what());
+      std::cerr << "操纵连接终止 " << e.what() << '\n';
+      std::this_thread::sleep_for(Ms(250));
+    }
+  }
+}
+
+void OperatorServer::serve()
+{
   const auto local = address(cfg_.bind);
   const auto remote = address(cfg_.peer);
   const std::regex name("[a-zA-Z0-9][a-zA-Z0-9-]{0,62}");
@@ -234,7 +257,7 @@ void OperatorServer::run()
       SSL_CTX_use_PrivateKey_file(ctx.get(), cfg_.key.c_str(), SSL_FILETYPE_PEM) != 1 ||
       SSL_CTX_check_private_key(ctx.get()) != 1)
   {
-    throw std::runtime_error("invalid_certificate_configuration");
+    throw std::invalid_argument("invalid_certificate_configuration");
   }
   SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
   Socket listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
@@ -251,8 +274,11 @@ void OperatorServer::run()
   }
   std::clog << "AUV2 " << (cfg_.live ? "LIVE" : "DRY") << " listen " << cfg_.bind << ':'
             << cfg_.port << '\n';
-  listening_ = true;
-  ready_.set_value();
+  if (!listening_)
+  {
+    listening_ = true;
+    ready_.set_value();
+  }
   Socket client(-1);
   std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
   while (!stopping_)
@@ -296,6 +322,10 @@ void OperatorServer::run()
     try
     {
       handshake(tls.get(), cfg_);
+      if (!begin_())
+      {
+        throw std::runtime_error("previous_session_stopping");
+      }
       break;
     }
     catch (const std::runtime_error &e)
@@ -305,7 +335,7 @@ void OperatorServer::run()
       client.closeNow();
     }
   }
-  // 合法 TAKE/2 只接受一次。此后哪怕首条命令就失效，也不能替换操作者。
+  // 合法 TAKE/3 只接受一次。此后哪怕首条命令就失效，也不能替换操作者。
   listener.closeNow();
   if (stopping_)
   {
@@ -315,7 +345,7 @@ void OperatorServer::run()
   for (std::uint64_t seq = 1; !stopping_; ++seq)
   {
     const auto next = Clock::now() + Ms(manual::kPeriodMs);
-    sendLine(tls.get(), "POLL/2 " + std::to_string(seq) + "\n", deadline);
+    sendLine(tls.get(), "POLL/3 " + std::to_string(seq) + "\n", deadline);
     const auto input =
         manual::decode(readLine(tls.get(), deadline), seq, manual::Protocol::Operator);
     if (!input || Clock::now() >= deadline || stopping_)
@@ -333,7 +363,8 @@ void OperatorServer::run()
     line.pop_back();
     line += reply.enabled ? " enabled " : " blocked ";
     line += reply.reason + " " + std::to_string(reply.published_sequence) + " " +
-            reply.published_kind + "\n";
+            reply.published_kind + " " + reply.lock_state + " " + std::to_string(reply.held_ms) +
+            "\n";
     sendLine(tls.get(), line, deadline);
     if (reply.preview.state == manual::State::Stopped || reply.preview.state == manual::State::Lost)
     {

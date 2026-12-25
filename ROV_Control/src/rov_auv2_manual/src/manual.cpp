@@ -50,21 +50,37 @@ std::optional<Input> decode(std::string_view line, std::uint64_t sequence, Proto
   std::string tag, index, source, action, token;
   std::uint64_t received = 0;
   const bool execute = protocol == Protocol::Operator;
-  if (!(fields >> tag >> index >> source >> action) || tag != (execute ? "AUV2/2" : "AUV2/1") ||
-      (execute && source != "pad") ||
-      !decimal(index, received) || received != sequence || (source != "pad" && source != "sim"))
+  if (!(fields >> tag >> index >> source >> action) || tag != (execute ? "AUV2/3" : "AUV2/1") ||
+      (execute && source != "pad") || !decimal(index, received) || received != sequence ||
+      (source != "pad" && source != "sim"))
   {
     return std::nullopt;
   }
   Input result;
   result.source = source == "pad" ? Source::Pad : Source::Sim;
-  if (action == "idle")
+  if (!execute && action == "idle")
   {
     result.action = Action::Idle;
   }
-  else if (action == "hold")
+  else if (!execute && action == "hold")
   {
     result.action = Action::Hold;
+  }
+  else if (action == "steer" && source == "pad")
+  {
+    result.action = Action::Steer;
+  }
+  else if (execute && action == "shoulder")
+  {
+    result.action = Action::Shoulder;
+  }
+  else if (execute && action == "both")
+  {
+    result.action = Action::ArmHold;
+  }
+  else if (execute && action == "disarm")
+  {
+    result.action = Action::Disarm;
   }
   else if (action == "lost")
   {
@@ -78,14 +94,16 @@ std::optional<Input> decode(std::string_view line, std::uint64_t sequence, Proto
   {
     return std::nullopt;
   }
-  for (auto &value : result.axes)
+  // 旧版四轴仅用于回显和模拟。实桨入口拒绝 v2、漏传扳机、负扳机和多余字段。
+  const std::size_t count = execute || result.action == Action::Steer ? 6 : 4;
+  for (std::size_t i = 0; i < count; ++i)
   {
-    if (!(fields >> token) || !decimal(token, value) || !inRange(value))
+    if (!(fields >> token) || !decimal(token, result.axes[i]))
     {
       return std::nullopt;
     }
   }
-  if (fields >> token)
+  if (!validAxes(result.axes) || fields >> token)
   {
     return std::nullopt;
   }
@@ -119,7 +137,7 @@ std::string_view name(State state)
 std::string encode(std::uint64_t sequence, const Preview &preview, Protocol protocol)
 {
   std::ostringstream output;
-  output << (protocol == Protocol::Operator ? "ECHO/2 " : "ECHO/1 ") << sequence << ' '
+  output << (protocol == Protocol::Operator ? "ECHO/3 " : "ECHO/1 ") << sequence << ' '
          << name(preview.state);
   for (const int value : preview.values)
   {
@@ -129,9 +147,20 @@ std::string encode(std::uint64_t sequence, const Preview &preview, Protocol prot
   return output.str();
 }
 
-std::array<int, 8> mix(const std::array<int, 4> &axes)
+bool validAxes(const std::array<int, 6> &axes)
 {
-  if (!std::all_of(axes.begin(), axes.end(), inRange))
+  return std::all_of(axes.begin(), axes.end(), inRange) && axes[4] >= 0 && axes[5] >= 0;
+}
+
+bool neutralAxes(const std::array<int, 6> &axes)
+{
+  // 两个扳机同时压到底也会相互抵消，不能用升沉差值判断回中。
+  return std::all_of(axes.begin(), axes.begin() + 4, centered) && axes[4] == 0 && axes[5] == 0;
+}
+
+std::array<int, 8> mix(const std::array<int, 6> &axes)
+{
+  if (!validAxes(axes))
   {
     return {};
   }
@@ -140,10 +169,13 @@ std::array<int, 8> mix(const std::array<int, 4> &axes)
   const double roll = axis(axes[2]);   // 右杆向右，绕 +X 右舷下沉
   const double pitch = -axis(axes[3]); // 右杆向前压艏，绕 -Y
 
+  // 两扳机保留全行程线性关系，RT 上升、LT 下潜。值为归一化请求，未套用推力曲线。
+  const double heave = static_cast<double>(axes[5] - axes[4]) / kFullScale;
   // T1–T4 水平，T5–T8 向上为正。两组的编号均为前右、前左、后右、后左。
   // 依据 B_FRD_O 的力矩行取符号。纵向推力自带的抬头力矩不在这里闭环补偿。
-  const std::array<double, 8> raw = {surge - yaw,  surge + yaw,  surge - yaw,   surge + yaw,
-                                     pitch - roll, pitch + roll, -pitch - roll, -pitch + roll};
+  const std::array<double, 8> raw = {
+      surge - yaw,          surge + yaw,          surge - yaw,          surge + yaw,
+      heave + pitch - roll, heave + pitch + roll, heave - pitch - roll, heave - pitch + roll};
   // 每根杆只影响本组。左杆斜推饱和时保留右杆俯仰与横滚幅度，反之同理。
   // 组内按同一比例缩小，避免单桨直接削顶破坏本组两轴之间的比例。
   std::array<int, 8> result{};
@@ -186,8 +218,7 @@ Preview ManualGate::update(const Input &input, TimeMs now_ms)
   {
     return preview_;
   }
-  if ((source_ && *source_ != input.source) ||
-      !std::all_of(input.axes.begin(), input.axes.end(), inRange))
+  if ((source_ && *source_ != input.source) || !validAxes(input.axes))
   {
     return stop(State::Invalid);
   }
@@ -201,7 +232,18 @@ Preview ManualGate::update(const Input &input, TimeMs now_ms)
   {
     return stop(State::Lost);
   }
-  const bool neutral = std::all_of(input.axes.begin(), input.axes.end(), centered);
+  const bool neutral = neutralAxes(input.axes);
+  if (input.action == Action::Steer)
+  {
+    // 六轴回显不依赖 LB，既不产生解锁动作也不决定实桨权限。
+    preview_ = Preview{neutral ? State::Ready : State::Active, mix(input.axes)};
+    return preview_;
+  }
+  if (input.action == Action::Disarm || input.action == Action::ArmHold ||
+      input.action == Action::Shoulder)
+  {
+    return stop(State::WaitNeutral);
+  }
   if (input.action == Action::Idle)
   {
     return stop(neutral ? State::Ready : State::WaitNeutral);

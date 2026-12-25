@@ -23,6 +23,14 @@ if(px4_msgs_FOUND AND EXISTS "${px4_msgs_DIR}/../msg/VehicleStatus.msg")
   file(STRINGS "${px4_msgs_DIR}/../msg/VehicleStatus.msg" v5
     REGEX "MESSAGE_VERSION[ ]*=[ ]*5([ #].*)?$")
 endif()
+# 在同一 install 目录从 ON 切回 OFF，colcon 会保留旧的实桨可执行文件。
+# 每次安装都更新本次构建类型。只有消息版本和显式编译选项同时匹配，才允许服务待命。
+set(output_profile "disabled")
+if(v5 AND AUV2_ENABLE_PX4_OUTPUT)
+  set(output_profile "AUV2/3 live")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/output_profile" "${output_profile}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/output_profile" DESTINATION share/${PROJECT_NAME})
 if(NOT v5)
   if(AUV2_ENABLE_PX4_OUTPUT)
     message(FATAL_ERROR "AUV2 actuator output requires the 672f8660e0 VehicleStatus v5 overlay")
@@ -53,7 +61,7 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   add_test(NAME output_messages COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/test/test_output_ros.py $<TARGET_FILE:auv2_output_fixture>)
-  set_tests_properties(output_messages PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+  set_tests_properties(output_messages PROPERTIES TIMEOUT 95 RUN_SERIAL TRUE
     ENVIRONMENT "ROS_DOMAIN_ID=107;FASTDDS_BUILTIN_TRANSPORTS=SHM;ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST")
 endif()
 if(AUV2_ENABLE_PX4_OUTPUT)

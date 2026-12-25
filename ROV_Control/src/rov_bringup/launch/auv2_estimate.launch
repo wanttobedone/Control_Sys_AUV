@@ -11,11 +11,13 @@
   <!-- 话题只走本机共享内存，避免和同一网络里四桨艇的同名 /fmu 话题混在一起。 -->
   <set_env name="FASTDDS_BUILTIN_TRANSPORTS" value="SHM"/>
   <!-- Agent 自带 Fast DDS。去掉 LD_LIBRARY_PATH，防止它误加载 ROS 的同名库。 -->
-  <executable if="$(var start_agent)" name="micro_xrce_agent" output="screen"
+  <!-- Agent 退出后由服务管理器重启整组。估计器独自异常退出时单独重启，
+       保留串口链路，手柄开环仍有机会送出上锁请求。 -->
+  <executable if="$(var start_agent)" name="micro_xrce_agent" output="screen" on_exit="shutdown"
     cmd="env -u LD_LIBRARY_PATH $(var agent) serial --dev $(var agent_device) -b $(var agent_baudrate) -v 4"/>
 
   <node pkg="rov_auv2_estimation" exec="auv2_estimation_node" name="estimation"
-        namespace="$(var vehicle)" output="screen">
+        namespace="$(var vehicle)" output="screen" respawn="true" respawn_delay="2.0">
     <param name="config" value="$(var config)"/>
   </node>
 </launch>

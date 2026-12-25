@@ -1,5 +1,5 @@
 // AUV2 开环节点。默认构建只有空跑程序，真实发布者仅存在于独立编译的目标。
-// 外部操作者负责模式和解锁。本节点不创建 VehicleCommand，不执行参数写入。
+// 本机先核对长按、ACK 和新鲜的飞控状态。只请求模式与普通解锁/上锁，不写参数。
 #include "rov_auv2_output/operator_server.h"
 
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -8,6 +8,8 @@
 #if defined(AUV2_PHYSICAL_OUTPUT) || defined(AUV2_TEST_OUTPUT)
 #include <px4_msgs/msg/actuator_motors.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
+#include <px4_msgs/msg/vehicle_command.hpp>
+#include <px4_msgs/msg/vehicle_command_ack.hpp>
 #endif
 
 #include <algorithm>
@@ -48,7 +50,15 @@ TimeMs nowMs()
 #if defined(AUV2_PHYSICAL_OUTPUT) || defined(AUV2_TEST_OUTPUT)
 using MotorsMsg = px4_msgs::msg::ActuatorMotors;
 using OffboardMsg = px4_msgs::msg::OffboardControlMode;
+using Command = px4_msgs::msg::VehicleCommand;
+using Ack = px4_msgs::msg::VehicleCommandAck;
+static_assert(Command::MESSAGE_VERSION == 1 && Ack::MESSAGE_VERSION == 2);
 static_assert(MotorsMsg::MESSAGE_VERSION == 0 && MotorsMsg::NUM_CONTROLS == 12);
+
+// ARM 与 DISARM 使用相同的 MAVLink 命令号。Commander 将源组件回填到 ACK 的目标组件，
+// 因此给上锁使用不同的回执地址，避免迟到的 ARM 回执被当成 DISARM 的确认。
+constexpr std::uint16_t kOperator = 191;
+constexpr std::uint16_t kLockOperator = 192;
 #endif
 
 std::string diagnostics(const Decision &d, const std::string &mode, bool readers_matched)
@@ -125,7 +135,7 @@ public:
       map.sign[i] = static_cast<int>(sign[i]);
       map.limit[i] = limit[i];
     }
-    gate_ = std::make_unique<OutputGate>(map, declare_parameter<int>("status_timeout_ms", 750));
+    const auto timeout = declare_parameter<int>("status_timeout_ms", 750);
     std::string status_topic = "/fmu/out/vehicle_status_v5";
 #ifdef AUV2_PHYSICAL_OUTPUT
     // 这些参数是运营者填写的实测记录确认，不是对固件参数的在线检查。
@@ -134,11 +144,11 @@ public:
         !declare_parameter<bool>("loss_verified", false) ||
         !declare_parameter<bool>("allow_output", false))
     {
-      throw std::invalid_argument("缺少本艇实测映射、中立、失联记录或本次输出许可");
+      throw std::invalid_argument("缺少本艇实测映射、中立、失联记录或本艇输出许可");
     }
     mode_ = "live";
     net.live = true;
-    createOutputs("/fmu/in/");
+    createOutputs("/fmu/in/", "/fmu/out/vehicle_command_ack_v2");
 #elif defined(AUV2_TEST_OUTPUT)
     // 单独构建，不安装。它与实机版共用消息组装逻辑，话题固定为测试域中的模拟接收器。
     if (get_node_base_interface()->get_context()->get_domain_id() == 0 || net.bind != "127.0.0.1" ||
@@ -148,8 +158,9 @@ public:
     }
     mode_ = "fixture";
     status_topic = "/auv2_test/vehicle_status_v5";
-    createOutputs("/auv2_test/in/");
+    createOutputs("/auv2_test/in/", "/auv2_test/vehicle_command_ack_v2");
 #endif
+    gate_ = std::make_unique<OutputGate>(map, timeout, mode_ == "dry");
     // 只保留最新的飞控状态，消息自带源时刻，重复帧不能续期。
     status_ =
         create_subscription<Vehicle>(status_topic, rclcpp::SensorDataQoS().keep_last(1),
@@ -174,14 +185,36 @@ public:
           }
           const auto preview = gate_->update(input, t);
           current_sequence_ = sequence;
-          return OperatorReply{preview, gate_->enabled(), gate_->reason(), published_sequence_,
-                               published_kind_};
+          return OperatorReply{
+              preview,         gate_->enabled(),    gate_->reason(), published_sequence_,
+              published_kind_, gate_->lockState(t), gate_->heldMs(t)};
         },
         [this](const std::string &reason)
         {
           std::lock_guard<std::mutex> guard(lock_);
-          gate_->stop(reason, nowMs());
+          if (operator_connected_)
+          {
+            gate_->stop(reason, nowMs());
+            operator_connected_ = false;
+          }
+        },
+        [this]()
+        {
+          std::lock_guard<std::mutex> guard(lock_);
+          if (exit_requested.load(std::memory_order_relaxed) || !gate_->resetSession(nowMs()))
+          {
+            return false;
+          }
+          operator_connected_ = true;
+          current_sequence_ = published_sequence_ = 0;
+          published_kind_ = "none";
+          return true;
         });
+  }
+
+  bool shutdownComplete() const
+  {
+    return shutdown_complete_;
   }
 
 private:
@@ -192,14 +225,25 @@ private:
     const auto wall = now().nanoseconds() / 1000;
     const auto t = nowMs();
     // 即使前后两次发现的发布者数量均为 1，串口 Agent 重启也不能延续原操纵会话。
-    if (status_->get_publisher_count() != 1 || msg.system_id != system_id_ ||
-        (source_ && std::memcmp(source_->data, publisher.data, sizeof(publisher.data)) != 0) ||
-        (msg.arming_state != Vehicle::ARMING_STATE_ARMED &&
-         msg.arming_state != Vehicle::ARMING_STATE_DISARMED) ||
-        wall <= 0 || msg.timestamp > static_cast<std::uint64_t>(wall + 2000))
+    const bool changed =
+        source_ && std::memcmp(source_->data, publisher.data, sizeof(publisher.data)) != 0;
+    const bool invalid = status_->get_publisher_count() != 1 || msg.system_id != system_id_ ||
+                         (msg.arming_state != Vehicle::ARMING_STATE_ARMED &&
+                          msg.arming_state != Vehicle::ARMING_STATE_DISARMED) ||
+                         wall <= 0 || msg.timestamp > static_cast<std::uint64_t>(wall + 2000);
+    if (invalid || changed)
     {
-      gate_->stop("status_source_invalid", t);
-      return;
+      // 新源不能续用旧权限。随后允许唯一、系统号匹配的新发布者报告上锁，
+      // 以便串口服务重启后能重新认证。待命期间只清空缓存，不发命令。
+      if (operator_connected_)
+      {
+        gate_->stop("status_source_invalid", t);
+      }
+      gate_->invalidateStatus();
+      if (invalid)
+      {
+        return;
+      }
     }
     source_ = publisher;
     const auto stamp = static_cast<std::int64_t>(msg.timestamp);
@@ -211,17 +255,75 @@ private:
   }
 
 #if defined(AUV2_PHYSICAL_OUTPUT) || defined(AUV2_TEST_OUTPUT)
-  void createOutputs(const std::string &prefix)
+  void createOutputs(const std::string &prefix, const std::string &ack_topic)
   {
     // 两路均为 volatile，只保留最新值，不在新订阅者到来时补发旧推力。
     const auto qos = rclcpp::QoS(1).best_effort().durability_volatile();
     offboard_ = create_publisher<OffboardMsg>(prefix + "offboard_control_mode", qos);
     motors_ = create_publisher<MotorsMsg>(prefix + "actuator_motors", qos);
+    command_ = create_publisher<Command>(prefix + "vehicle_command_v1", qos);
+    ack_ = create_subscription<Ack>(ack_topic, rclcpp::SensorDataQoS(),
+                                    [this](const Ack &msg) { onAck(msg); });
     if (offboard_->get_topic_name() != prefix + "offboard_control_mode" ||
+        command_->get_topic_name() != prefix + "vehicle_command_v1" ||
+        ack_->get_topic_name() != ack_topic ||
         motors_->get_topic_name() != prefix + "actuator_motors")
     {
       throw std::runtime_error("执行器输出不允许话题重映射");
     }
+  }
+
+  void onAck(const Ack &msg)
+  {
+    std::lock_guard<std::mutex> guard(lock_);
+    const auto request = gate_->pending();
+    const auto wall = now().nanoseconds() / 1000;
+    if (request == Request::None || request != sent_request_ || msg.command != sent_command_ ||
+        msg.target_system != system_id_ || msg.target_component != sent_component_ ||
+        msg.timestamp < sent_us_ || wall < 0 ||
+        msg.timestamp > static_cast<std::uint64_t>(wall + 2000) || msg.from_external ||
+        ack_->get_publisher_count() != 1 || msg.result == Ack::VEHICLE_CMD_RESULT_IN_PROGRESS)
+    {
+      return;
+    }
+    RCLCPP_INFO(get_logger(), "飞控命令 %u，ACK %u，结果参数 %d", msg.command, unsigned(msg.result),
+                msg.result_param2);
+    gate_->onAck(request, msg.result == Ack::VEHICLE_CMD_RESULT_ACCEPTED, nowMs());
+  }
+
+  void sendRequest(Request request, std::uint64_t stamp, bool retry)
+  {
+    Command cmd;
+    cmd.timestamp = stamp;
+    cmd.target_system = cmd.source_system = system_id_;
+    cmd.target_component = 1;
+    cmd.source_component = request == Request::Disarm ? kLockOperator : kOperator;
+    cmd.from_external = true;
+    if (request == Request::Offboard)
+    {
+      cmd.command = Command::VEHICLE_CMD_DO_SET_MODE;
+      cmd.param1 = 1.f; // MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+      cmd.param2 = 6.f; // PX4_CUSTOM_MAIN_MODE_OFFBOARD
+    }
+    else
+    {
+      cmd.command = Command::VEHICLE_CMD_COMPONENT_ARM_DISARM;
+      cmd.param1 = request == Request::Arm ? 1.f : 0.f;
+      cmd.param2 = 0.f; // 只发普通请求，保留 PX4 对解锁、上锁的全部检查。
+    }
+    sent_request_ = request;
+    if (!retry)
+    {
+      // 同一次上锁的重发共用首次请求的时间下界，避免遗漏稍晚抵达的回执。
+      sent_us_ = stamp;
+    }
+    sent_command_ = cmd.command;
+    sent_component_ = cmd.source_component;
+    command_->publish(cmd);
+    RCLCPP_INFO(get_logger(), "已请求飞控 %s，等待 ACK 和状态",
+                request == Request::Offboard ? "Offboard"
+                : request == Request::Arm    ? "解锁"
+                                             : "上锁");
   }
 
   void publish(const Decision &d)
@@ -254,7 +356,17 @@ private:
       mode.direct_actuator = true; // 所有位置、速度和姿态控制标志保持 false。
       offboard_->publish(mode);
     }
+    if (d.request != Request::None)
+    {
+      sendRequest(d.request, stamp, d.retry);
+    }
   }
+  Request sent_request_ = Request::None;
+  std::uint64_t sent_us_ = 0;
+  std::uint32_t sent_command_ = 0;
+  std::uint16_t sent_component_ = 0;
+  rclcpp::Publisher<Command>::SharedPtr command_;
+  rclcpp::Subscription<Ack>::SharedPtr ack_;
   rclcpp::Publisher<OffboardMsg>::SharedPtr offboard_;
   rclcpp::Publisher<MotorsMsg>::SharedPtr motors_;
 #endif
@@ -266,42 +378,47 @@ private:
     {
       std::lock_guard<std::mutex> guard(lock_);
       const auto t = nowMs();
-      if (exit_requested.load(std::memory_order_relaxed))
+      const bool exiting = exit_requested.load(std::memory_order_relaxed);
+      if (exiting && operator_connected_)
       {
         gate_->stop("process_shutdown", t);
       }
-      if (status_->get_publisher_count() > 1)
+      if (operator_connected_ && status_->get_publisher_count() > 1)
       {
         gate_->stop("status_conflict", t);
       }
 #if defined(AUV2_PHYSICAL_OUTPUT) || defined(AUV2_TEST_OUTPUT)
       // 唯一输出端。发现同名发布者时停止争用，任何新输入都不能自动恢复。
       const bool conflict = count_publishers(offboard_->get_topic_name()) > 1 ||
-                            count_publishers(motors_->get_topic_name()) > 1;
-      if (conflict)
+                            count_publishers(motors_->get_topic_name()) > 1 ||
+                            count_publishers(command_->get_topic_name()) > 1 ||
+                            ack_->get_publisher_count() > 1;
+      if (operator_connected_ && conflict)
       {
         gate_->stop("duplicate_output", t);
       }
 #endif
-      decision = gate_->tick(t);
 #if defined(AUV2_PHYSICAL_OUTPUT) || defined(AUV2_TEST_OUTPUT)
       // 防止只连上心跳而电机通道未匹配时进入 Offboard。丢失任一路均撤销会话。
       // 订阅端先发现发布者时，反向的匹配仍可能没完成。用执行侧本拍的实读值
       // 回报建链情况，以便开测前核对。它不等于飞控收到指令或推进器已动作。
-      readers_matched = offboard_->get_subscription_count() && motors_->get_subscription_count();
-      if (decision.heartbeat && !readers_matched)
+      readers_matched = offboard_->get_subscription_count() && motors_->get_subscription_count() &&
+                        command_->get_subscription_count() && ack_->get_publisher_count() == 1;
+      if (gate_->streaming() && !readers_matched)
       {
         gate_->stop("missing_output_reader", t);
-        decision = gate_->tick(t);
       }
+      decision = gate_->tick(t);
       // 重名发布者会撤销心跳和非零权限。若本程序刚在输出，也要发送停止尾帧。
       publish(decision);
 #else
+      decision = gate_->tick(t);
       if (decision.terminal && decision.motors)
       {
         gate_->noteNeutralPublished(); // 干跑只模拟门控计数，published_kind 始终为 none。
       }
 #endif
+      shutdown_complete_ = exiting && !gate_->draining();
     }
     if (last_reason_ != decision.reason)
     {
@@ -314,6 +431,8 @@ private:
   }
 
   std::uint32_t system_id_ = 0;
+  bool operator_connected_ = false;
+  bool shutdown_complete_ = false; // 只由单线程 ROS 执行器读写
   std::string mode_ = "dry", last_reason_;
   std::unique_ptr<OutputGate> gate_;
   std::mutex lock_;
@@ -334,9 +453,9 @@ int main(int argc, char **argv)
   std::signal(SIGINT, requestExit);
   std::signal(SIGTERM, requestExit);
   std::signal(SIGHUP, requestExit);
-  rclcpp::init(argc, argv, rclcpp::InitOptions{}, rclcpp::SignalHandlerOptions::None);
   try
   {
+    rclcpp::init(argc, argv, rclcpp::InitOptions{}, rclcpp::SignalHandlerOptions::None);
     auto node = std::make_shared<rov_auv2::output::OutputNode>();
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
@@ -353,10 +472,10 @@ int main(int argc, char **argv)
       failure = std::current_exception();
       requestExit(0);
     }
-    // 普通退出时留出五个 20 ms 周期发送中立量，再关闭 DDS。进程被强杀、主机失电
-    // 或串口断开时这段代码没有机会工作，那些情况必须由飞控自身的失联保护处理。
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(140);
-    while (rclcpp::ok() && std::chrono::steady_clock::now() < deadline)
+    // 普通退出还要处理上锁回执和飞控状态，最多约两秒。强杀、失电或硬件断链
+    // 无法依靠此处送出停止命令，必须另外验证飞控失联保护。
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2100);
+    while (rclcpp::ok() && !node->shutdownComplete() && std::chrono::steady_clock::now() < deadline)
     {
       executor.spin_once(std::chrono::milliseconds(20));
     }
@@ -368,6 +487,17 @@ int main(int argc, char **argv)
     }
     rclcpp::shutdown();
     return 0;
+  }
+  catch (const std::invalid_argument &e)
+  {
+    std::cerr << "AUV2 配置错误，停止等待人工核验 " << e.what() << '\n';
+    rclcpp::shutdown();
+    return 78;
+  }
+  catch (const rclcpp::exceptions::RCLInvalidROSArgsError &e)
+  {
+    std::cerr << "AUV2 无法解析 ROS 参数 " << e.what() << '\n';
+    return 78;
   }
   catch (const std::exception &e)
   {
