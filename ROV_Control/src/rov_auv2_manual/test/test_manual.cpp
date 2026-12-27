@@ -42,13 +42,33 @@ TEST(Protocol, SixInputsCannotUpgradeEchoOrReuseAnOldOperator)
 {
   EXPECT_TRUE(decode("AUV2/1 1 pad steer 0 0 0 0 1 800", 1));
   EXPECT_FALSE(decode("AUV2/1 1 pad both 0 0 0 0 0 0", 1));
-  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 0 0", 1));
+  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 0 0 0", 1));
   const auto control = Protocol::Operator;
-  EXPECT_TRUE(decode("AUV2/3 1 pad both 0 0 0 0 0 0", 1, control));
+  EXPECT_TRUE(decode("AUV2/3 1 pad both 0 0 0 0 0 0 0", 1, control));
   EXPECT_FALSE(decode("AUV2/2 1 pad hold 0 0 0 0", 1, control));
   EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0", 1, control));
-  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 -1 1000", 1, control));
-  EXPECT_FALSE(decode("AUV2/3 1 sim both 0 0 0 0 0 0", 1, control));
+  EXPECT_FALSE(decode("AUV2/3 1 pad steer 0 0 0 0 -1 1000 0", 1, control));
+  EXPECT_FALSE(decode("AUV2/3 1 sim both 0 0 0 0 0 0 0", 1, control));
+}
+
+TEST(Protocol, OnlyPowerFramesCarryALimitRequest)
+{
+  const auto control = Protocol::Operator;
+  const std::string frame = "AUV2/3 1 pad steer 0 500 0 0 0 0";
+  for (const int percent : {0, 1, 45, 100})
+  {
+    const auto input = decode(frame + " " + std::to_string(percent), 1, control);
+    ASSERT_TRUE(input);
+    EXPECT_EQ(input->limit_percent, percent);
+    EXPECT_EQ(input->axes[1], 500);
+  }
+  // 旧版地面站不带这一项。负数、超过 100、小数和多余字段都不是有效请求。
+  for (const char *tail : {"", " -1", " 101", " 4.5", " 45 0"})
+  {
+    EXPECT_FALSE(decode(frame + tail, 1, control)) << tail;
+  }
+  // 17882 的普通回显不收限幅。
+  EXPECT_FALSE(decode("AUV2/1 1 pad steer 0 500 0 0 0 0 45", 1));
 }
 
 TEST(Mix, ScaleEachBankIndependentlyAndKeepZero)

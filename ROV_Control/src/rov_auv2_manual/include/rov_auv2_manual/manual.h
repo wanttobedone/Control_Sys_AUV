@@ -49,6 +49,8 @@ struct Input
   Action action = Action::Lost;
   // 双杆向右、向上为正。LX、LY、RX、RY 取 ±1000，LT、RT 各取 0..1000。
   std::array<int, 6> axes{};
+  // 操作者在网页新设的限幅，单位 %。0 表示这帧不改。只有 17883 的动力帧带这一项。
+  int limit_percent = 0;
 };
 
 struct Preview
@@ -59,7 +61,7 @@ struct Preview
 };
 
 // 每次仅允许回应最新一条请求。语法损坏、越界或使用旧序号时不返回输入。
-// 版本由已选定的服务端入口传入，不由对端报文切换。v3 只走双向认证的执行连接。
+// 版本由已选定的服务端入口传入，不由对端报文切换。v3 只走 17883 的执行连接。
 enum class Protocol
 {
   Preview,

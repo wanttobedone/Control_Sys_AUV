@@ -5,11 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
-#include <memory>
 #include <netinet/tcp.h>
-#include <openssl/err.h>
-#include <openssl/ssl.h>
-#include <openssl/x509v3.h>
 #include <poll.h>
 #include <regex>
 #include <stdexcept>
@@ -58,15 +54,9 @@ in_addr address(const std::string &text)
 }
 
 // 所有网络等待共用本帧的绝对期限。即使不断送来半行字节也不能续期。
-void waitTls(SSL *tls, int result, Deadline deadline)
+void waitSocket(int fd, short events, Deadline deadline)
 {
-  const int error = SSL_get_error(tls, result);
-  if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE)
-  {
-    throw std::runtime_error("tls_closed_or_invalid");
-  }
-  pollfd poller{SSL_get_fd(tls),
-                static_cast<short>(error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT), 0};
+  pollfd poller{fd, events, 0};
   for (;;)
   {
     const auto left = std::chrono::ceil<Ms>(deadline - Clock::now()).count();
@@ -86,33 +76,52 @@ void waitTls(SSL *tls, int result, Deadline deadline)
   }
 }
 
-void sendLine(SSL *tls, const std::string &line, Deadline deadline)
+// 一行可能分几次才写完。写完只表示交给了本机发送缓冲，对端断开时结束本轮。
+void sendLine(int fd, const std::string &line, Deadline deadline)
 {
+  std::size_t sent = 0;
   while (Clock::now() < deadline)
   {
-    ERR_clear_error();
-    const int n = SSL_write(tls, line.data(), static_cast<int>(line.size()));
-    if (n == static_cast<int>(line.size()))
+    const auto n = send(fd, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
+    if (n >= 0)
     {
-      return;
+      sent += static_cast<std::size_t>(n);
+      if (sent == line.size())
+      {
+        return;
+      }
     }
-    waitTls(tls, n, deadline);
+    else if (errno == EAGAIN || errno == EWOULDBLOCK)
+    {
+      waitSocket(fd, POLLOUT, deadline);
+    }
+    else if (errno != EINTR)
+    {
+      throw std::runtime_error("network_closed");
+    }
   }
   throw std::runtime_error("send_timeout");
 }
 
-std::string readLine(SSL *tls, Deadline deadline)
+std::string readLine(int fd, Deadline deadline)
 {
   std::string data;
   char block[129];
   while (Clock::now() < deadline)
   {
-    ERR_clear_error();
-    const int n = SSL_read(tls, block, sizeof(block));
+    const auto n = recv(fd, block, sizeof(block), 0);
+    if (n < 0 && errno == EINTR)
+    {
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+      waitSocket(fd, POLLIN, deadline);
+      continue;
+    }
     if (n <= 0)
     {
-      waitTls(tls, n, deadline);
-      continue;
+      throw std::runtime_error("network_closed");
     }
     data.append(block, static_cast<std::size_t>(n));
     if (data.size() > 128)
@@ -132,38 +141,19 @@ std::string readLine(SSL *tls, Deadline deadline)
   throw std::runtime_error("input_timeout");
 }
 
-void handshake(SSL *tls, const Network &cfg)
+void handshake(int fd, const Network &cfg)
 {
-  // 握手与运行分开限时。校验证书链、用途和唯一允许的操作者证书名称。
+  // 握手与运行分开限时。艇端先报艇号、开机编号和空跑/实桨标志，URGC 核对一致后
+  // 回 TAKE/3 和本轮操纵号，才算接管。端口探测和格式不对的连接都走不到这一步。
   const auto deadline = Clock::now() + Ms(1000);
-  auto *param = SSL_get0_param(tls);
-  X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_WILDCARDS);
-  if (X509_VERIFY_PARAM_set1_host(param, cfg.client.c_str(), cfg.client.size()) != 1)
-  {
-    throw std::runtime_error("invalid_client_name");
-  }
-  while (true)
-  {
-    ERR_clear_error();
-    const int rc = SSL_accept(tls);
-    if (rc == 1)
-    {
-      break;
-    }
-    waitTls(tls, rc, deadline);
-  }
-  if (SSL_get_verify_result(tls) != X509_V_OK)
-  {
-    throw std::runtime_error("client_certificate_invalid");
-  }
   std::string boot;
   std::ifstream("/proc/sys/kernel/random/boot_id") >> boot;
   if (boot.empty())
   {
     throw std::runtime_error("missing_boot_id");
   }
-  sendLine(tls, "BOAT/3 " + cfg.vehicle + " " + boot + (cfg.live ? " live\n" : " dry\n"), deadline);
-  const auto take = readLine(tls, deadline);
+  sendLine(fd, "BOAT/3 " + cfg.vehicle + " " + boot + (cfg.live ? " live\n" : " dry\n"), deadline);
+  const auto take = readLine(fd, deadline);
   if (!std::regex_match(take, std::regex("TAKE/3 [0-9a-f]{32}")))
   {
     throw std::runtime_error("invalid_session");
@@ -216,7 +206,7 @@ OperatorServer::~OperatorServer()
 
 void OperatorServer::run()
 {
-  // 每轮接管结束后，下一次必须重新认证。不得沿用旧序号或把排队连接当作新授权。
+  // 每轮接管结束后，下一次必须重新握手。不得沿用旧序号或把排队连接当作新授权。
   while (!stopping_)
   {
     try
@@ -244,22 +234,10 @@ void OperatorServer::serve()
   const std::regex name("[a-zA-Z0-9][a-zA-Z0-9-]{0,62}");
   if (cfg_.port < 1024 || cfg_.port > 65535 || cfg_.port == 17882 || cfg_.port == 8810 ||
       ((ntohl(local.s_addr) >> 24) == 127) != ((ntohl(remote.s_addr) >> 24) == 127) ||
-      !std::regex_match(cfg_.vehicle, name) || !std::regex_match(cfg_.client, name) ||
-      cfg_.vehicle == cfg_.client)
+      !std::regex_match(cfg_.vehicle, name))
   {
     throw std::invalid_argument("invalid_operator_parameters");
   }
-  std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> ctx(SSL_CTX_new(TLS_server_method()),
-                                                        SSL_CTX_free);
-  if (!ctx || SSL_CTX_set_min_proto_version(ctx.get(), TLS1_3_VERSION) != 1 ||
-      SSL_CTX_load_verify_locations(ctx.get(), cfg_.ca.c_str(), nullptr) != 1 ||
-      SSL_CTX_use_certificate_chain_file(ctx.get(), cfg_.certificate.c_str()) != 1 ||
-      SSL_CTX_use_PrivateKey_file(ctx.get(), cfg_.key.c_str(), SSL_FILETYPE_PEM) != 1 ||
-      SSL_CTX_check_private_key(ctx.get()) != 1)
-  {
-    throw std::invalid_argument("invalid_certificate_configuration");
-  }
-  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
   Socket listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
   const int yes = 1;
   sockaddr_in local_addr{};
@@ -280,7 +258,6 @@ void OperatorServer::serve()
     ready_.set_value();
   }
   Socket client(-1);
-  std::unique_ptr<SSL, decltype(&SSL_free)> tls(nullptr, SSL_free);
   while (!stopping_)
   {
     pollfd p{listener.fd, POLLIN, 0};
@@ -310,18 +287,14 @@ void OperatorServer::serve()
       client.closeNow();
       continue;
     }
-    // 端口探测、证书不匹配以及握手中途关闭都不代表操作者已接管。
-    // 每次尝试独立创建 TLS 状态，仍然限制对端、证书、艇号和握手时限。
-    ERR_clear_error();
-    tls.reset(SSL_new(ctx.get()));
-    if (!tls || SSL_set_fd(tls.get(), client.fd) != 1 ||
-        setsockopt(client.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)))
+    // 端口探测、格式不对以及握手中途关闭都不代表操作者已接管，继续等下一个连接。
+    if (setsockopt(client.fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)))
     {
       throw std::runtime_error("operator_socket_failed");
     }
     try
     {
-      handshake(tls.get(), cfg_);
+      handshake(client.fd, cfg_);
       if (!begin_())
       {
         throw std::runtime_error("previous_session_stopping");
@@ -331,7 +304,6 @@ void OperatorServer::serve()
     catch (const std::runtime_error &e)
     {
       std::cerr << "握手未完成，继续等待操作者 " << e.what() << '\n';
-      tls.reset();
       client.closeNow();
     }
   }
@@ -345,9 +317,9 @@ void OperatorServer::serve()
   for (std::uint64_t seq = 1; !stopping_; ++seq)
   {
     const auto next = Clock::now() + Ms(manual::kPeriodMs);
-    sendLine(tls.get(), "POLL/3 " + std::to_string(seq) + "\n", deadline);
+    sendLine(client.fd, "POLL/3 " + std::to_string(seq) + "\n", deadline);
     const auto input =
-        manual::decode(readLine(tls.get(), deadline), seq, manual::Protocol::Operator);
+        manual::decode(readLine(client.fd, deadline), seq, manual::Protocol::Operator);
     if (!input || Clock::now() >= deadline || stopping_)
     {
       throw std::runtime_error("invalid_operator_input");
@@ -364,11 +336,10 @@ void OperatorServer::serve()
     line += reply.enabled ? " enabled " : " blocked ";
     line += reply.reason + " " + std::to_string(reply.published_sequence) + " " +
             reply.published_kind + " " + reply.lock_state + " " + std::to_string(reply.held_ms) +
-            "\n";
-    sendLine(tls.get(), line, deadline);
+            " " + std::to_string(reply.limit_percent) + "\n";
+    sendLine(client.fd, line, deadline);
     if (reply.preview.state == manual::State::Stopped || reply.preview.state == manual::State::Lost)
     {
-      SSL_shutdown(tls.get());
       return;
     }
     std::this_thread::sleep_until(next);

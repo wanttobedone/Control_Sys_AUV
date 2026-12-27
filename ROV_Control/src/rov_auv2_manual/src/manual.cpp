@@ -103,6 +103,12 @@ std::optional<Input> decode(std::string_view line, std::uint64_t sequence, Proto
       return std::nullopt;
     }
   }
+  // 动力帧以限幅请求结尾。能不能改由 OutputGate 按锁态决定，这里只管数值范围。
+  if (execute && (!(fields >> token) || !decimal(token, result.limit_percent) ||
+                  result.limit_percent < 0 || result.limit_percent > 100))
+  {
+    return std::nullopt;
+  }
   if (!validAxes(result.axes) || fields >> token)
   {
     return std::nullopt;

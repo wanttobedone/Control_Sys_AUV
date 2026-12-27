@@ -13,7 +13,7 @@ using manual::State;
 
 Mapping example()
 {
-  return {{1, 2, 3, 4, 5, 6, 7, 8}, {1, 1, 1, 1, 1, 1, 1, 1}, {.2, .2, .2, .2, .2, .2, .2, .2}};
+  return {{1, 2, 3, 4, 5, 6, 7, 8}, {1, 1, 1, 1, 1, 1, 1, 1}};
 }
 
 const Input center{Source::Pad, Action::Steer};
@@ -87,16 +87,14 @@ TEST(Output, RejectBadMappingAndUnknownInputs)
   m = example();
   m.sign[0] = 0;
   EXPECT_THROW(validateConfig(m), std::invalid_argument);
-  for (const double value : {0., -1., 1.01, std::numeric_limits<double>::quiet_NaN()})
+  for (const int percent : {-1, 0, 101})
   {
-    m = example();
-    m.limit[7] = value;
-    EXPECT_THROW(validateConfig(m), std::invalid_argument);
+    EXPECT_THROW(OutputGate(example(), percent, 750), std::invalid_argument);
   }
   m = example();
   std::swap(m.motor[0], m.motor[7]);
   m.sign[0] = -1;
-  const auto v = toMotors(m, {500, 0, 0, 0, 0, 0, 0, 1000});
+  const auto v = toMotors(m, {500, 0, 0, 0, 0, 0, 0, 1000}, 20);
   EXPECT_FLOAT_EQ(v[7], -.1f);
   EXPECT_FLOAT_EQ(v[0], .2f);
   EXPECT_FALSE(manual::decode("AUV2/2 1 sim hold 0 0 0 0", 1, manual::Protocol::Operator));
@@ -106,7 +104,7 @@ TEST(Output, RejectBadMappingAndUnknownInputs)
 
 TEST(Output, FreeDriveAfterReleaseAndStop)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   gate.update(center, 3340);
   auto d = gate.tick(3340);
@@ -133,7 +131,7 @@ TEST(Output, FreeDriveAfterReleaseAndStop)
 
 TEST(Output, LockWithXAndDriveAgainOnSameSession)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   gate.update({Source::Pad, Action::Disarm}, 3340);
   const auto x = gate.tick(3340);
@@ -186,13 +184,90 @@ TEST(Output, LockWithXAndDriveAgainOnSameSession)
   EXPECT_FALSE(gate.tick(8180).heartbeat);
 }
 
+TEST(Output, LimitChangesOnlyAfterUnlockAndLastsForThisConnection)
+{
+  const auto asking = [](Input input, int percent)
+  {
+    input.limit_percent = percent;
+    return input;
+  };
+  OutputGate gate(example(), 20, 750);
+  // 上锁、双肩计时和等待解锁回执期间，每帧都要求 90%，全部作废。
+  for (TimeMs t = 0; t <= 2050; t += 50)
+  {
+    gate.onStatus({false, true, false, t * 1000 + 1, 0, 0, 1}, t);
+    gate.update(asking(t == 0 ? center : hold, 90), t);
+    ASSERT_EQ(gate.tick(t).request, t == 2050 ? Request::Arm : Request::None);
+  }
+  gate.onStatus({true, true, false, 2070001, 0, 2060000, 1}, 2070);
+  gate.update(asking(center, 90), 2080); // 飞控已报告解锁，但这次请求的回执还没到
+  EXPECT_EQ(gate.limitPercent(), 20);
+  gate.onAck(Request::Arm, true, 2090);
+  gate.update(center, 2100);
+  gate.update(forward, 2120);
+  ASSERT_FLOAT_EQ(gate.tick(2120).control[0], .2f);
+
+  // 解锁后推着杆改，下一拍八路都按新值输出。请求只随一帧到达，之后一直保持。
+  const Input surge_and_rise{Source::Pad, Action::Steer, {0, 1000, 0, 0, 0, 500}};
+  gate.update(asking(surge_and_rise, 45), 2140);
+  for (TimeMs t = 2140; t <= 2180; t += 20)
+  {
+    const auto d = gate.tick(t);
+    EXPECT_TRUE(d.enabled);
+    EXPECT_EQ(d.limit_percent, 45);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+      EXPECT_FLOAT_EQ(d.control[i], i < 4 ? .45f : .225f);
+    }
+    gate.update(surge_and_rise, t + 10);
+  }
+
+  // X 和限幅请求同一帧到达时先上锁。等待上锁期间和上锁之后也不能改，数值保持 45%。
+  gate.update(asking({Source::Pad, Action::Disarm}, 80), 2200);
+  ASSERT_EQ(gate.tick(2200).request, Request::Disarm);
+  gate.update(asking(center, 80), 2220);
+  gate.onAck(Request::Disarm, true, 2230);
+  gate.onStatus({false, true, false, 2240001, 0, 0, 1}, 2240);
+  gate.update(asking(center, 80), 2260);
+  EXPECT_EQ(gate.lockState(2260), "disarmed");
+  EXPECT_EQ(gate.limitPercent(), 45);
+
+  // 同一次连接里再次解锁，沿用 45%。
+  for (TimeMs t = 2280; t <= 4280; t += 20)
+  {
+    gate.onStatus({false, true, false, t * 1000 + 1, 0, 0, 1}, t);
+    gate.update(hold, t);
+    ASSERT_EQ(gate.tick(t).request, t == 4280 ? Request::Arm : Request::None);
+  }
+  gate.onStatus({true, true, false, 4300001, 0, 4290000, 1}, 4300);
+  gate.onAck(Request::Arm, true, 4310);
+  gate.update(center, 4320);
+  gate.update(forward, 4340);
+  EXPECT_FLOAT_EQ(gate.tick(4340).control[0], .45f);
+
+  // 退出动力后重新连接，回到默认值。
+  gate.update({Source::Pad, Action::Stop}, 4360);
+  ASSERT_EQ(gate.tick(4360).request, Request::Disarm);
+  gate.onAck(Request::Disarm, true, 4370);
+  gate.onStatus({false, true, false, 4380001, 0, 0, 1}, 4380);
+  ASSERT_TRUE(gate.resetSession(4380));
+  EXPECT_EQ(gate.limitPercent(), 20);
+
+  // 飞控由别处解锁时，这次连接没有接管，也不能改。
+  OutputGate external(example(), 20, 750);
+  external.onStatus({true, false, false, 1000, 0, 1, 1}, 1);
+  external.update(asking(center, 90), 10);
+  EXPECT_EQ(external.reason(), "need_disarmed");
+  EXPECT_EQ(external.limitPercent(), 20);
+}
+
 TEST(Output, BothButtonsNeedContinuousSamplesAndReleasedTriggers)
 {
   for (const auto &interruption : {center, Input{Source::Pad, Action::Shoulder},
                                    Input{Source::Pad, Action::ArmHold, {0, 0, 0, 0, 500, 500}},
                                    Input{Source::Pad, Action::ArmHold, {0, 101, 0, 0}}})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     for (TimeMs t = 0; t <= 2150; t += 50)
     {
       gate.onStatus({false, false, false, t * 1000 + 1, 0}, t);
@@ -207,7 +282,7 @@ TEST(Output, LateArmAfterXNeverEnablesAndRejectionDoesNotRetry)
 {
   for (const bool cancel : {false, true})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     for (TimeMs t = 0; t <= 2050; t += 50)
     {
       gate.onStatus({false, true, false, t * 1000 + 1, 0, 0, 1}, t);
@@ -245,7 +320,7 @@ TEST(Output, LateAckCannotConfirmAnotherFlightEpoch)
                            Status{true, true, false, 2090001, 0, 2060000, 2080000},
                            Status{false, true, false, 2090001, 0, 0, 1}})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     for (TimeMs t = 0; t <= 2050; t += 50)
     {
       gate.onStatus({false, true, false, t * 1000 + 1, 0, 0, 1}, t);
@@ -274,7 +349,7 @@ TEST(Output, LostInputStaleHeartbeatAndNoAutomaticRecovery)
 {
   for (const bool stall_output : {false, true})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     prepare(gate);
     if (stall_output)
     {
@@ -301,7 +376,7 @@ TEST(Output, LostInputStaleHeartbeatAndNoAutomaticRecovery)
 
 TEST(Output, StatusTimeoutIsNotExtendedByDuplicates)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   for (TimeMs t = 3360; t < 4010; t += 50)
   {
@@ -321,7 +396,7 @@ TEST(Output, FailClosedOnWrongModeArmingAndFailsafe)
 {
   for (const auto &s : {Status{false, true}, Status{true, false}, Status{true, true, true}})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     prepare(gate);
     auto status = s;
     status.stamp_us = 3340001;
@@ -335,7 +410,7 @@ TEST(Output, FailClosedOnWrongModeArmingAndFailsafe)
     EXPECT_EQ(d.reason, s.armed ? "flight_state_lost" : "flight_disarmed");
     expectZero(d.control);
   }
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   gate.onStatus({true, true, false, 1, 0}, 0);
   gate.update(center, 0);
   EXPECT_FALSE(gate.tick(0).heartbeat);
@@ -349,7 +424,7 @@ TEST(Output, FailClosedOnWrongModeArmingAndFailsafe)
 
 TEST(Output, ConflictingReportsDoNotKeepOldOwnership)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   gate.onStatus({false, false, false, 3260001, 80}, 3340);
   const auto d = gate.tick(3340);
@@ -366,7 +441,7 @@ TEST(Output, RequireBothFlightEpochsBeforeTakingControl)
   for (const auto &s : {Status{true, true, false, 1200001, 0, 0, 1140000},
                         Status{true, true, false, 1200001, 0, 1150000, 0}})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     prime(gate);
     gate.onStatus(s, 1200);
     const auto d = gate.tick(1200);
@@ -383,7 +458,7 @@ TEST(Output, ReArmOrModeRoundTripCannotInheritHeldStick)
   {
     for (const bool duplicate_stamp : {false, true})
     {
-      OutputGate gate(example(), 750);
+      OutputGate gate(example(), 20, 750);
       prepare(gate);
       Status s{true, true, false, duplicate_stamp ? 3260001 : 3340001, 0, 3210000, 3140000};
       if (rearm)
@@ -416,7 +491,7 @@ TEST(Output, ReArmOrModeRoundTripCannotInheritHeldStick)
 
 TEST(Output, LockRequiresReportAfterPressAndHeldXDoesNotRestartIt)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   gate.onStatus({false, false, false, 1000, 0}, 1);
   const Input x{Source::Pad, Action::Disarm};
   gate.update(x, 20);
@@ -442,7 +517,7 @@ TEST(Output, ExternalArmIsNeverTakenOverButXAndExitCanLock)
 {
   for (const auto action : {Action::Disarm, Action::Stop})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     gate.onStatus({true, false, false, 1000, 0, 1, 1}, 1);
     // 待命时任意外部解锁不该触发电机、模式或命令。
     EXPECT_EQ(gate.tick(1).request, Request::None);
@@ -465,11 +540,11 @@ TEST(Output, ExternalArmIsNeverTakenOverButXAndExitCanLock)
 
 TEST(Output, ExternalArmDisconnectDoesNotRequireFirstStickSample)
 {
-  // 已认证的会话既可能丢掉第一帧，也可能在运行中失去输入。两者均只请求普通上锁，
-  // 不发送 Offboard 心跳或电机帧。未认证时仅收到外部解锁状态不产生请求。
+  // 已接管的会话既可能丢掉第一帧，也可能在运行中失去输入。两者均只请求普通上锁，
+  // 不发送 Offboard 心跳或电机帧。未接管时仅收到外部解锁状态不产生请求。
   for (const auto action : {Action::Lost, Action::Steer})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     gate.onStatus({true, false, false, 1000, 0, 1, 1}, 1);
     EXPECT_EQ(gate.tick(1).request, Request::None);
     ASSERT_TRUE(gate.resetSession(2));
@@ -487,7 +562,7 @@ TEST(Output, DisarmRetriesUntilIndependentLockEvidenceEvenAfterDisconnect)
   {
     for (const bool reject : {false, true})
     {
-      OutputGate gate(example(), 750);
+      OutputGate gate(example(), 20, 750);
       prepare(gate);
       gate.update({Source::Pad, action}, 3340);
       ASSERT_EQ(gate.tick(3340).request, Request::Disarm);
@@ -537,7 +612,7 @@ TEST(Output, DisarmRetriesUntilIndependentLockEvidenceEvenAfterDisconnect)
 
 TEST(Output, UnconfirmedStopEndsRetriesAndRequiresFreshPermission)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   gate.stop("duplicate_output", 3340);
   for (TimeMs t = 3340; t <= 5500; t += 20)
@@ -560,7 +635,7 @@ TEST(Output, UnconfirmedStopEndsRetriesAndRequiresFreshPermission)
 
 TEST(Output, FailsafeWhileLockingMustAlsoWithdrawHeartbeat)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   prepare(gate);
   gate.update({Source::Pad, Action::Disarm}, 3340);
   ASSERT_EQ(gate.tick(3340).request, Request::Disarm);
@@ -574,7 +649,7 @@ TEST(Output, FailsafeWhileLockingMustAlsoWithdrawHeartbeat)
 
 TEST(Output, DryRunNeverWaitsForAnAckOrRequestsArm)
 {
-  OutputGate gate(example(), 750, true);
+  OutputGate gate(example(), 20, 750, true);
   for (TimeMs t = 0; t <= 2050; t += 50)
   {
     gate.onStatus({false, false, false, t * 1000 + 1, 0}, t);
@@ -588,7 +663,7 @@ TEST(Output, DryRunNeverWaitsForAnAckOrRequestsArm)
 
 TEST(Output, ExplainWhyPrestreamCannotStart)
 {
-  OutputGate gate(example(), 750);
+  OutputGate gate(example(), 20, 750);
   gate.update(center, 0);
   EXPECT_EQ(gate.reason(), "need_fresh_status");
   gate.onStatus({true, false, false, 10000, 0}, 10);
@@ -607,7 +682,7 @@ TEST(Output, LostAndSimAreTerminal)
 {
   for (const auto &input : {Input{Source::Sim, Action::Idle}, Input{Source::Pad, Action::Lost}})
   {
-    OutputGate gate(example(), 750);
+    OutputGate gate(example(), 20, 750);
     prepare(gate);
     gate.update(input, 3340);
     const auto d = gate.tick(3340);

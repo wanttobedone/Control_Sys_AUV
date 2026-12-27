@@ -11,7 +11,7 @@ namespace rov_auv2::output
 {
 struct Network
 {
-  std::string bind, peer, vehicle, client, ca, certificate, key;
+  std::string bind, peer, vehicle;
   int port = 17883;
   bool live = false;
 };
@@ -26,9 +26,10 @@ struct OperatorReply
   std::string published_kind = "none";
   std::string lock_state = "unknown";
   unsigned held_ms = 0;
+  int limit_percent = 0; // 艇端当前生效的限幅，单位 %
 };
 
-// I/O 线程只提交最新一条已认证输入。任何阻塞或异常都不妨碍 ROS 定时器按时撤销意图。
+// I/O 线程只提交已接管会话的最新一条输入。任何阻塞或异常都不妨碍 ROS 定时器按时撤销意图。
 class OperatorServer
 {
 public:
@@ -47,7 +48,7 @@ private:
   Receive receive_;
   End end_;
   Begin begin_;
-  // 证书、监听地址和端口都可用后才完成构造，配置错误同步报告给启动者。
+  // 监听地址和端口都可用后才完成构造，配置错误同步报告给启动者。
   std::promise<void> ready_;
   bool listening_ = false; // 仅由接收线程读写，区分启动失败与会话断开
   std::atomic_bool stopping_{false};

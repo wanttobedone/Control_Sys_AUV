@@ -1,6 +1,6 @@
 #!/bin/bash
 # 由 auv2@.service 分别启动。估计与串口共享同一实例，回显和动力各自独立。
-# 退出码 78 表示缺少本艇配置。等待人工核验，避免反复重启或套用其他艇的值。
+# 退出码 78 表示参数表缺失或有误，或者没装实桨版。重启解决不了，systemd 不再重试。
 set -e
 cd /home/nvidia/Desktop/main/Control_Sys_AUV/ROV_Control
 role=${1:-}
@@ -10,7 +10,7 @@ case "$role" in
   estimate|gateway) ;;
   output)
     if [[ ! -s "$config" || ! -r "$config" ]]; then
-      echo "无本艇实测配置 $config，动力服务保持关闭。" >&2
+      echo "找不到参数表 $config，动力服务没有启动。" >&2
       exit 78
     fi ;;
   *) echo "仅支持 estimate、gateway、output 三个实例。" >&2; exit 78 ;;

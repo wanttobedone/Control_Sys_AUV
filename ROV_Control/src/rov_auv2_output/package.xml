@@ -10,7 +10,6 @@
   <depend>rclcpp</depend>
   <depend>px4_msgs</depend>
   <depend>std_msgs</depend>
-  <depend>openssl</depend>
   <test_depend>libgtest-dev</test_depend>
   <test_depend>rclpy</test_depend>
   <test_depend>python3</test_depend>

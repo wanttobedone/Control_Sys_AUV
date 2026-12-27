@@ -1,14 +1,12 @@
-"""用临时证书和合成的 v5 状态检验实际组帧。只准调用不安装的测试程序。"""
+"""用合成的 v5 状态检验实际组帧。只准调用不安装的测试程序。"""
 import json
 import math
 import os
 from pathlib import Path
 import signal
 import socket
-import ssl
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 
@@ -21,36 +19,17 @@ PROGRAM = Path(sys.argv.pop(1)).resolve()
 PROFILE = Path(__file__).resolve().parents[2] / "rov_bringup/config/auv2_output.yaml"
 
 
-def make_credentials(folder):
-    """一次性测试 CA 与两端证书。测试结束由临时目录回收，不得作为部署证书。"""
-    def ssl_tool(*args):
-        subprocess.run(["openssl", *args], cwd=folder, check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
-    ssl_tool("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-             "-nodes", "-days", "1", "-subj", "/CN=Test", "-keyout", "ca.key", "-out", "ca.pem")
-    for name, kind in (("auv2-lab", "serverAuth"), ("operator-lab", "clientAuth")):
-        ssl_tool("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                 "-subj", "/CN=" + name, "-keyout", name + ".key", "-out", name + ".csr")
-        (folder / "ext").write_text(f"subjectAltName=DNS:{name}\nextendedKeyUsage={kind}\n")
-        ssl_tool("x509", "-req", "-days", "1", "-in", name + ".csr", "-CA", "ca.pem",
-                 "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "ext", "-out", name + ".pem")
-
-
 class OutputTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if (PROGRAM.name != "auv2_output_fixture" or os.getenv("ROS_DOMAIN_ID", "0") == "0"
                 or os.getenv("FASTDDS_BUILTIN_TRANSPORTS") != "SHM"):
             raise RuntimeError("只允许测试域内的本机消息夹具")
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.folder = Path(cls.temp.name)
-        make_credentials(cls.folder)
         rclpy.init()
 
     @classmethod
     def tearDownClass(cls):
         rclpy.try_shutdown()
-        cls.temp.cleanup()
 
     def setUp(self):
         self.node = rclpy.create_node("auv2_software_receiver")
@@ -73,13 +52,12 @@ class OutputTest(unittest.TestCase):
             tmp.bind(("127.0.0.1", 0))
             self.port = tmp.getsockname()[1]
         # 与部署脚本使用同一份 MEE 参数表。保留实际 motor 和 sign，只在隔离测试中
-        # 覆盖回环地址、一次性证书和归一化测试上限，绝不以测试结果填实艇验收标志。
+        # 覆盖回环地址和默认限幅，绝不以测试结果填实艇验收标志。
         args = [str(PROGRAM), "--ros-args", "-r", "__ns:=/auv2_test", "--params-file", str(PROFILE)]
         for setting in [f"port:={self.port}", "bind:=127.0.0.1", "peer:=127.0.0.1",
-                        "limit:=[0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2]",
-                        "ca:=ca.pem", "certificate:=auv2-lab.pem", "key:=auv2-lab.key"]:
+                        "limit_percent:=20"]:
             args.extend(["-p", setting])
-        self.proc = subprocess.Popen(args, cwd=self.folder)
+        self.proc = subprocess.Popen(args)
         self.addCleanup(self.close_process)
         deadline = time.monotonic() + 4
         while self.status.get_subscription_count() == 0 or not all(
@@ -107,31 +85,26 @@ class OutputTest(unittest.TestCase):
             self.proc.send_signal(signal.SIGINT)
             self.proc.wait(4)
 
-    def enter(self, certificate=True):
-        ctx = ssl.create_default_context(cafile=str(self.folder / "ca.pem"))
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-        if certificate:
-            ctx.load_cert_chain(str(self.folder / "operator-lab.pem"),
-                                str(self.folder / "operator-lab.key"))
-        # DDS 发现发布者和服务端加载证书没有固定先后，拒绝连接不算认证失败。
+    def connect(self, source="127.0.0.1"):
+        # DDS 发现发布者和服务端开始监听没有固定先后，端口还没开时稍等再连。
         deadline = time.monotonic() + 3.0
         while True:
             try:
-                sock = socket.create_connection(("127.0.0.1", self.port), timeout=1)
-                break
+                sock = socket.create_connection(("127.0.0.1", self.port), timeout=1,
+                                                source_address=(source, 0))
+                self.addCleanup(sock.close)
+                return sock
             except ConnectionRefusedError:
                 if self.proc.poll() is not None or time.monotonic() >= deadline:
                     raise
                 time.sleep(.01)
-        self.stream = ctx.wrap_socket(sock, server_hostname="auv2-lab")
-        self.addCleanup(self.stream.close)
+
+    def enter(self):
+        self.stream = self.connect()
         self.reader = self.stream.makefile("rb")
         self.addCleanup(self.reader.close)
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        hello = self.reader.readline().decode()
-        if not hello:
-            raise EOFError("握手被拒")
-        self.assertEqual(hello, f"BOAT/3 auv2-lab {boot} dry\n")
+        self.assertEqual(self.reader.readline().decode(), f"BOAT/3 auv2-lab {boot} dry\n")
         self.stream.sendall(b"TAKE/3 " + b"a" * 32 + b"\n")
 
     def send_status(self, armed, armed_time=1010000, mode_time=990000, offboard=False):
@@ -155,21 +128,36 @@ class OutputTest(unittest.TestCase):
         while time.monotonic() < end:
             rclpy.spin_once(self.node, timeout_sec=.003)
 
-    def exchange(self, action="steer", y=0, source="pad", lt=0, rt=0):
+    def exchange(self, action="steer", y=0, source="pad", lt=0, rt=0, limit=0):
         poll = self.reader.readline().decode().split()
         self.assertEqual(len(poll), 2, f"未收到询问，末次诊断 {self.preview}")
         self.assertEqual(poll[0], "POLL/3")
-        self.stream.sendall(f"AUV2/3 {poll[1]} {source} {action} 0 {y} 0 0 {lt} {rt}\n".encode())
+        self.stream.sendall(f"AUV2/3 {poll[1]} {source} {action} 0 {y} 0 0 {lt} {rt} {limit}\n".encode())
         return self.reader.readline().decode().split()
 
-    def test_requires_operator_certificate(self):
+    def assert_dropped(self, sock):
+        # 对端仍有未读字节时关闭会表现为复位，两种情况都表示艇端已断开。
+        try:
+            self.assertEqual(sock.recv(1), b"")
+        except ConnectionResetError:
+            pass
+
+    def test_rejected_connections_do_not_take_over(self):
+        # 飞控此时已由别处解锁。没有真正接管的连接不能引出上锁、心跳或电机指令。
         self.send_status(True)
         self.spin(.05)
-        with self.assertRaises((ssl.SSLError, ConnectionResetError, EOFError)):
-            self.enter(certificate=False)
+        # 回环里换一个源地址，相当于网线上不是 peer 的另一台电脑，连艇号都收不到。
+        self.assert_dropped(self.connect(source="127.0.0.2"))
+        # 旧协议、残缺操纵号，以及旧版笔记本发来的加密握手开头。
+        for wrong in (b"TAKE/2 " + b"a" * 32 + b"\n", b"TAKE/3 abc\n", b"\x16\x03\x01" + b"\0" * 200):
+            with self.subTest(wrong=wrong[:8]):
+                sock = self.connect()
+                self.assertTrue(sock.makefile("rb").readline().startswith(b"BOAT/3 auv2-lab "))
+                sock.sendall(wrong)
+                self.assert_dropped(sock)
         self.spin(.1)
         self.assertFalse(self.requests or self.beats or self.commands)
-        # 缺证书的握手被拒后，受信操作者仍可接管。新一轮连接须拿到退出之后的上锁状态。
+        # 之后正常接管不受影响。新一轮连接须拿到退出之后的上锁状态。
         self.send_status(False)
         self.spin(.06)
         self.enter()
@@ -198,20 +186,21 @@ class OutputTest(unittest.TestCase):
         self.spin(.2)
         self.assertFalse(self.beats or self.commands)
 
-    def drive(self):
+    def drive(self, early_limit=0):
+        # early_limit 是解锁前每帧都带上的限幅请求，不应起作用。
         self.send_status(False)
         self.enter()
         for _ in range(3):
             self.send_status(False)
-            self.exchange()
+            self.exchange(limit=early_limit)
             self.spin(.01)
         # 只有新鲜的双肩键连续样本能请求切模式。检查中立、请求顺序和状态回读。
         self.assertFalse(self.requests)
         for _ in range(47):
             self.send_status(False)
-            reply = self.exchange("both")
+            reply = self.exchange("both", limit=early_limit)
             self.spin(.025)
-            self.assertEqual(reply[11], "blocked")
+            self.assertEqual((reply[11], reply[17]), ("blocked", "20"))
             if self.requests:
                 break
         self.assertTrue(self.beats and self.commands)
@@ -228,7 +217,7 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         for _ in range(4):
             self.send_status(False, offboard=True)
-            self.exchange("both")
+            self.exchange("both", limit=early_limit)
             self.spin(.03)
             if len(self.requests) > 1:
                 break
@@ -271,8 +260,39 @@ class OutputTest(unittest.TestCase):
         self.send_status(False)
         self.spin(.06)
 
+    def test_operator_limit_scales_all_eight_only_while_armed(self):
+        self.drive(early_limit=90)
+        reply = self.exchange("steer", 1000, rt=500, limit=45)
+        self.assertEqual((len(reply), reply[17]), (18, "45"))
+        for _ in range(3):
+            self.send_status(True)
+            reply = self.exchange("steer", 1000, rt=500)
+            self.spin(.025)
+        self.assertEqual(reply[17], "45")
+        self.assertEqual(self.preview["limit_percent"], 45)
+        # 水平组满行程、垂直组半行程，一起按 45% 缩放，方向仍取自参数表。
+        for actual, wanted in zip(self.commands[-1].control[:8],
+                                  (.45, -.45, .45, -.45, .225, -.225, -.225, .225)):
+            self.assertAlmostEqual(actual, wanted, places=5)
+        # 按 X 上锁后不能再改，已设的数值保留。
+        self.exchange("disarm")
+        self.spin(.05)
+        self.respond(self.requests[-1])
+        self.send_status(False, offboard=True)
+        self.spin(.03)
+        self.assertEqual(self.exchange(limit=80)[15:], ["disarmed", "0", "45"])
+        # 退出并重新连接，从默认值开始。
+        self.assertEqual(self.exchange("stop")[2], "stopped")
+        self.spin(.08)
+        self.respond(self.requests[-1])
+        self.send_status(False)
+        self.spin(.08)
+        self.enter()
+        self.assertEqual(self.exchange()[17], "20")
+        self.assertEqual(self.exchange("stop")[2], "stopped")
+
     def test_external_arm_lost_before_first_sample(self):
-        # 已认证且已收到第一条 POLL，但手柄一帧都没有送回。此时也要上锁。
+        # 已接管且已收到第一条 POLL，但手柄一帧都没有送回。此时也要上锁。
         for _ in range(3):
             self.send_status(True)
             self.spin(.035)

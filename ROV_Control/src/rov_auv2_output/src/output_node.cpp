@@ -68,7 +68,7 @@ std::string diagnostics(const Decision &d, const std::string &mode, bool readers
   line << "{\"mode\":\"" << mode << "\",\"reason\":\"" << d.reason
        << "\",\"enabled\":" << std::boolalpha << d.enabled << ",\"heartbeat\":" << d.heartbeat
        << ",\"eligible_to_publish\":" << d.motors << ",\"terminal\":" << d.terminal
-       << ",\"readers_matched\":" << readers_matched;
+       << ",\"readers_matched\":" << readers_matched << ",\"limit_percent\":" << d.limit_percent;
   for (const bool actual : {false, true})
   {
     line << (actual ? ",\"gated\":[" : ",\"mapped\":[");
@@ -99,14 +99,10 @@ public:
     net.bind = declare_parameter<std::string>("bind", "127.0.0.1");
     net.peer = declare_parameter<std::string>("peer", "127.0.0.1");
     net.vehicle = declare_parameter<std::string>("vehicle_id", "auv2-lab");
-    net.client = declare_parameter<std::string>("operator_id", "operator-lab");
-    net.ca = declare_parameter<std::string>("ca", "");
-    net.certificate = declare_parameter<std::string>("certificate", "");
-    net.key = declare_parameter<std::string>("key", "");
     const auto port = declare_parameter<int>("port", 17883);
-    if (port < 1024 || port > 65535 || net.ca.empty() || net.certificate.empty() || net.key.empty())
+    if (port < 1024 || port > 65535)
     {
-      throw std::invalid_argument("必须指定有效的 port、ca、certificate 和 key 文件");
+      throw std::invalid_argument("port 必须在 1024..65535");
     }
     net.port = static_cast<int>(port);
     const auto id = declare_parameter<int>("system_id", 1);
@@ -119,10 +115,9 @@ public:
         declare_parameter<std::vector<std::int64_t>>("motor", std::vector<std::int64_t>{});
     const auto sign =
         declare_parameter<std::vector<std::int64_t>>("sign", std::vector<std::int64_t>{});
-    const auto limit = declare_parameter<std::vector<double>>("limit", std::vector<double>{});
-    if (motor.size() != 8 || sign.size() != 8 || limit.size() != 8)
+    if (motor.size() != 8 || sign.size() != 8)
     {
-      throw std::invalid_argument("motor、sign、limit 必须分别给出 8 项，不猜测实艇配置");
+      throw std::invalid_argument("motor、sign 必须分别给出 8 项，不猜测实艇配置");
     }
     Mapping map;
     for (std::size_t i = 0; i < 8; ++i)
@@ -133,19 +128,13 @@ public:
       }
       map.motor[i] = static_cast<int>(motor[i]);
       map.sign[i] = static_cast<int>(sign[i]);
-      map.limit[i] = limit[i];
     }
+    // 每次连接动力都从这个默认值开始，解锁后由操作者在地面站改。
+    const auto limit = declare_parameter<int>("limit_percent", 30);
     const auto timeout = declare_parameter<int>("status_timeout_ms", 750);
     std::string status_topic = "/fmu/out/vehicle_status_v5";
 #ifdef AUV2_PHYSICAL_OUTPUT
-    // 这些参数是运营者填写的实测记录确认，不是对固件参数的在线检查。
-    if (!declare_parameter<bool>("mapping_verified", false) ||
-        !declare_parameter<bool>("neutral_verified", false) ||
-        !declare_parameter<bool>("loss_verified", false) ||
-        !declare_parameter<bool>("allow_output", false))
-    {
-      throw std::invalid_argument("缺少本艇实测映射、中立、失联记录或本艇输出许可");
-    }
+    // 启动后只等地面站连接。网页确认且手柄回中后才发心跳和零量，双肩解锁后才发杆量。
     mode_ = "live";
     net.live = true;
     createOutputs("/fmu/in/", "/fmu/out/vehicle_command_ack_v2");
@@ -160,7 +149,7 @@ public:
     status_topic = "/auv2_test/vehicle_status_v5";
     createOutputs("/auv2_test/in/", "/auv2_test/vehicle_command_ack_v2");
 #endif
-    gate_ = std::make_unique<OutputGate>(map, timeout, mode_ == "dry");
+    gate_ = std::make_unique<OutputGate>(map, static_cast<int>(limit), timeout, mode_ == "dry");
     // 只保留最新的飞控状态，消息自带源时刻，重复帧不能续期。
     status_ =
         create_subscription<Vehicle>(status_topic, rclcpp::SensorDataQoS().keep_last(1),
@@ -186,8 +175,8 @@ public:
           const auto preview = gate_->update(input, t);
           current_sequence_ = sequence;
           return OperatorReply{
-              preview,         gate_->enabled(),    gate_->reason(), published_sequence_,
-              published_kind_, gate_->lockState(t), gate_->heldMs(t)};
+              preview,         gate_->enabled(),    gate_->reason(),  published_sequence_,
+              published_kind_, gate_->lockState(t), gate_->heldMs(t), gate_->limitPercent()};
         },
         [this](const std::string &reason)
         {
@@ -234,7 +223,7 @@ private:
     if (invalid || changed)
     {
       // 新源不能续用旧权限。随后允许唯一、系统号匹配的新发布者报告上锁，
-      // 以便串口服务重启后能重新认证。待命期间只清空缓存，不发命令。
+      // 以便串口服务重启后能重新接管。待命期间只清空缓存，不发命令。
       if (operator_connected_)
       {
         gate_->stop("status_source_invalid", t);
@@ -425,6 +414,12 @@ private:
       last_reason_ = decision.reason;
       RCLCPP_INFO(get_logger(), "AUV2 %s: %s", mode_.c_str(), last_reason_.c_str());
     }
+    if (last_limit_percent_ != decision.limit_percent)
+    {
+      // 启动时的默认值、操作者每次改动和重新连接后的复位都留下记录，便于事后核对推力。
+      last_limit_percent_ = decision.limit_percent;
+      RCLCPP_INFO(get_logger(), "AUV2 %s 限幅 %d%%", mode_.c_str(), last_limit_percent_);
+    }
     std_msgs::msg::String report;
     report.data = diagnostics(decision, mode_, readers_matched);
     diagnostic_->publish(report);
@@ -434,6 +429,7 @@ private:
   bool operator_connected_ = false;
   bool shutdown_complete_ = false; // 只由单线程 ROS 执行器读写
   std::string mode_ = "dry", last_reason_;
+  int last_limit_percent_ = 0;
   std::unique_ptr<OutputGate> gate_;
   std::mutex lock_;
   std::optional<rmw_gid_t> source_;
@@ -490,7 +486,7 @@ int main(int argc, char **argv)
   }
   catch (const std::invalid_argument &e)
   {
-    std::cerr << "AUV2 配置错误，停止等待人工核验 " << e.what() << '\n';
+    std::cerr << "AUV2 参数有误，程序退出 " << e.what() << '\n';
     rclcpp::shutdown();
     return 78;
   }

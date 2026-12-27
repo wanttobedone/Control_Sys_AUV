@@ -9,12 +9,11 @@ namespace rov_auv2::output
 using manual::TimeMs;
 using Motors = std::array<float, 12>;
 
-// 索引 i 为物理 T(i+1)。只在这里做一次桨号和方向补偿。限制是归一化量，不是 N 或 PWM。
+// 索引 i 为物理 T(i+1)。只在这里做一次桨号和方向补偿。
 struct Mapping
 {
   std::array<int, 8> motor{};
   std::array<int, 8> sign{};
-  std::array<double, 8> limit{};
 };
 
 struct Status
@@ -47,19 +46,22 @@ struct Decision
   bool enabled = false;
   bool terminal = false;
   std::string reason = "no_session";
+  int limit_percent = 0; // 算出下面两组量所用的限幅，单位 %
   Motors control{};
   Motors preview{}; // 仅计算，便于在上锁台架检查映射
 };
 
 void validateConfig(const Mapping &map);
-Motors toMotors(const Mapping &map, const std::array<int, 8> &intent);
+// limit_percent 按比例缩放整个行程，八桨共用。它是电机指令满量程的百分比，不是推力或 PWM。
+Motors toMotors(const Mapping &map, const std::array<int, 8> &intent, int limit_percent);
 
 // 按单一时间线串行调用。X 请求上锁，保留连接，正常退出则销毁本轮操纵资格。
 // 该类不引用估计结果，停止路径不等待地面站、ESKF 或传感器融合。
 class OutputGate
 {
 public:
-  explicit OutputGate(Mapping map, TimeMs status_timeout_ms, bool dry_run = false);
+  explicit OutputGate(Mapping map, int limit_percent, TimeMs status_timeout_ms,
+                      bool dry_run = false);
   void onStatus(const Status &status, TimeMs now);
   void invalidateStatus(); // 来源失效后需要新报告，不能复用前一个发布者的缓存。
   void onAck(Request command, bool accepted, TimeMs now);
@@ -78,6 +80,10 @@ public:
   }
   std::string lockState(TimeMs now) const;
   unsigned heldMs(TimeMs now) const;
+  int limitPercent() const
+  {
+    return limit_percent_;
+  }
   manual::Preview update(const manual::Input &input, TimeMs now);
   void stop(const std::string &reason, TimeMs now);
   Decision tick(TimeMs now);
@@ -98,6 +104,8 @@ private:
   void confirm(TimeMs now);
   void lock(TimeMs now, bool explicit_press);
   Mapping map_;
+  int default_limit_percent_;
+  int limit_percent_; // 当前生效值。同一次连接内上锁再解锁不变，重新连接回到默认值。
   TimeMs status_timeout_ms_;
   bool dry_run_;
   manual::ManualGate gate_;

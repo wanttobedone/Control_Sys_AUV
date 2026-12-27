@@ -9,24 +9,14 @@
     sign:  [ 1, -1,  1, -1,  1, -1, -1,  1 ]
     # 2026-12-25，QGC 单路 PWM > 1500 µs 时按出风的反方向推断艇体受力。
     # T2、T4、T6、T7 只在 toMotors() 补偿一次。尚待水中核对，不据此推断桨叶手性。
-    # 八路归一化上限，按 T 编号。0.0 表示未定，现有校验会拒绝启动。
-    # 逐路实测后填 (0,1] 内的浮点数，不能把商品推力或空跑算例当成实测值。
-    limit: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # 八桨共用的默认限幅，填 1–100 的整数，单位 %。它是电机指令满量程的百分比，不是推力。
+    # 每次连接动力都从这个值开始。解锁后在地面站的限幅框里改，只在这次连接内有效。
+    limit_percent: 30
 
-    # 本艇有线网络和身份。下列证书仅记录 Jetson 路径，证书和私钥不进仓库。
+    # 本艇有线网络和艇号。bind 是 Jetson 网口，peer 是笔记本网口，其他地址连不进来。
     bind: "192.168.58.2"
     peer: "192.168.58.1"
     port: 17883
     vehicle_id: "auv2-lab"
-    operator_id: "operator-lab"
     system_id: 1
     status_timeout_ms: 750
-    ca: "/etc/auv2/certs/ca.pem"
-    certificate: "/etc/auv2/certs/auv2-lab.pem"
-    key: "/etc/auv2/certs/auv2-lab.key"
-
-    # 只记录本艇本轮验收。不同飞控不能继承旧结果，未核项保持 false。
-    mapping_verified: false
-    neutral_verified: false
-    loss_verified: false
-    allow_output: false

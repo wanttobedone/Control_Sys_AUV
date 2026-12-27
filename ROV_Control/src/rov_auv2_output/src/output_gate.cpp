@@ -1,6 +1,5 @@
 #include "rov_auv2_output/output_gate.h"
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <stdexcept>
 
@@ -25,18 +24,16 @@ void validateConfig(const Mapping &map)
   {
     const int m = map.motor[i];
     if (m < 1 || m > 8 || seen[static_cast<std::size_t>(m - 1)] ||
-        (map.sign[i] != 1 && map.sign[i] != -1) || !std::isfinite(map.limit[i]) ||
-        map.limit[i] <= 0 || map.limit[i] > 1)
+        (map.sign[i] != 1 && map.sign[i] != -1))
     {
-      throw std::invalid_argument(
-          "T" + std::to_string(i + 1) +
-          " 配置错误，motor 必须为 1..8 的排列，sign 必须为 ±1，limit 必须在 (0,1]");
+      throw std::invalid_argument("T" + std::to_string(i + 1) +
+                                  " 配置错误，motor 必须为 1..8 的排列，sign 必须为 ±1");
     }
     seen[static_cast<std::size_t>(m - 1)] = true;
   }
 }
 
-Motors toMotors(const Mapping &map, const std::array<int, 8> &intent)
+Motors toMotors(const Mapping &map, const std::array<int, 8> &intent, int limit_percent)
 {
   Motors values;
   // PX4 ActuatorMotors 共 12 槽。仅 1..8 是双向电机，未用通道按消息约定写 NaN。
@@ -45,15 +42,20 @@ Motors toMotors(const Mapping &map, const std::array<int, 8> &intent)
   {
     const double rate = std::clamp(double(intent[i]) / manual::kFullScale, -1., 1.);
     values.at(static_cast<std::size_t>(map.motor[i] - 1)) =
-        static_cast<float>(rate * map.sign[i] * map.limit[i]);
+        static_cast<float>(rate * map.sign[i] * limit_percent / 100.);
   }
   return values;
 }
 
-OutputGate::OutputGate(Mapping map, TimeMs timeout, bool dry_run)
-    : map_(map), status_timeout_ms_(timeout), dry_run_(dry_run)
+OutputGate::OutputGate(Mapping map, int limit_percent, TimeMs timeout, bool dry_run)
+    : map_(map), default_limit_percent_(limit_percent), limit_percent_(limit_percent),
+      status_timeout_ms_(timeout), dry_run_(dry_run)
 {
   validateConfig(map_);
+  if (limit_percent < 1 || limit_percent > 100)
+  {
+    throw std::invalid_argument("limit_percent 应在 1..100");
+  }
   if (timeout <= 0 || timeout > 1500)
   {
     throw std::invalid_argument("status_timeout_ms 应在 1..1500 ms");
@@ -85,7 +87,7 @@ unsigned OutputGate::heldMs(TimeMs now) const
 
 bool OutputGate::resetSession(TimeMs now)
 {
-  // 首次认证不改变已有的飞控状态。旧会话的停止帧和普通上锁窗口必须独立收完。
+  // 首次接管不改变已有的飞控状态。旧会话的停止帧和普通上锁窗口必须独立收完。
   if (stopped_at_ < 0)
   {
     return input_at_ < 0;
@@ -94,11 +96,11 @@ bool OutputGate::resetSession(TimeMs now)
   {
     return false;
   }
-  // 即使上次未能确认上锁，也允许操作者重新认证后按 X。新会话不得沿用旧会话
+  // 即使上次未能确认上锁，也允许操作者重新接管后按 X。新会话不得沿用旧会话
   // 结束之前的上锁报告。未获得新鲜上锁前，不能预送心跳、申请模式或输出。
   const auto current = status_;
   const auto received = fresh(now) && status_at_ > stopped_at_ ? status_at_ : -1;
-  *this = OutputGate(map_, status_timeout_ms_, dry_run_);
+  *this = OutputGate(map_, default_limit_percent_, status_timeout_ms_, dry_run_);
   status_ = current;
   status_at_ = received;
   return true;
@@ -147,10 +149,10 @@ void OutputGate::stop(const std::string &reason, TimeMs now)
   const bool ours = (arm_sent_ || in_control_) && status_.offboard && !status_.failsafe &&
                     (status_.armed || pending_ == Request::Arm || pending_ == Request::Disarm);
   // 中立帧只能在本程序仍持有输出时提交。上锁请求另行处理，失去 Offboard、
-  // 进入保护或命令未获确认时也必须尽力上锁。仅经认证的会话能到达此处的退出分支。
-  // 证书和 TAKE 认证通过就已进入动力会话。第一条 POLL 的应答可能永远不到，
+  // 进入保护或命令未获确认时也必须尽力上锁。仅已接管的会话能到达此处的退出分支。
+  // 收到合法的 TAKE 就已进入动力会话。第一条 POLL 的应答可能永远不到，
   // 不能用“收过杆量”作为上锁条件。外部已解锁或锁态不明时仍请求普通上锁。
-  // 端口探测、认证失败和待命均由 OutputNode 挡在这里之前。
+  // 端口探测、握手失败和待命均由 OutputNode 挡在这里之前。
   const bool operator_exit = reason == "operator_stop";
   const bool need_lock =
       arm_sent_ || status_.armed || !fresh(now) || (operator_exit && !lock_sequence_);
@@ -453,6 +455,12 @@ manual::Preview OutputGate::update(const manual::Input &input, TimeMs now)
   }
   if (in_control_)
   {
+    // 限幅只在本次连接已解锁时可改，下一拍起八路按新值缩放。上锁、等待回执或由别处解锁时
+    // 都走不到这里，收到的请求直接作废，不会留到下次解锁才生效。
+    if (input.limit_percent != 0)
+    {
+      limit_percent_ = input.limit_percent;
+    }
     // 解锁后不沿用长按时的输入，也不要求一直按住 LB。肩键误触只撤销出力，
     // 再次松开和回中后才能继续，双肩键从不切换到反向的锁态。
     if (!free)
@@ -540,8 +548,9 @@ Decision OutputGate::tick(TimeMs now)
   d.heartbeat = streaming_;
   d.enabled = enabled();
   d.motors = streaming_ || neutral_remaining_ > 0;
-  d.preview = toMotors(map_, latest_.values);
-  d.control = d.enabled ? d.preview : toMotors(map_, {});
+  d.limit_percent = limit_percent_;
+  d.preview = toMotors(map_, latest_.values, limit_percent_);
+  d.control = d.enabled ? d.preview : toMotors(map_, {}, limit_percent_);
   return d;
 }
 
