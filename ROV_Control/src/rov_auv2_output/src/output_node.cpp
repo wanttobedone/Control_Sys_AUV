@@ -219,7 +219,7 @@ private:
     const bool invalid = status_->get_publisher_count() != 1 || msg.system_id != system_id_ ||
                          (msg.arming_state != Vehicle::ARMING_STATE_ARMED &&
                           msg.arming_state != Vehicle::ARMING_STATE_DISARMED) ||
-                         wall <= 0 || msg.timestamp > static_cast<std::uint64_t>(wall + 2000);
+                         wall <= 0 || msg.timestamp > static_cast<std::uint64_t>(wall + 50000);
     if (invalid || changed)
     {
       // 新源不能续用旧权限。随后允许唯一、系统号匹配的新发布者报告上锁，
@@ -270,7 +270,7 @@ private:
     if (request == Request::None || request != sent_request_ || msg.command != sent_command_ ||
         msg.target_system != system_id_ || msg.target_component != sent_component_ ||
         msg.timestamp < sent_us_ || wall < 0 ||
-        msg.timestamp > static_cast<std::uint64_t>(wall + 2000) || msg.from_external ||
+        msg.timestamp > static_cast<std::uint64_t>(wall + 50000) || msg.from_external ||
         ack_->get_publisher_count() != 1 || msg.result == Ack::VEHICLE_CMD_RESULT_IN_PROGRESS)
     {
       return;

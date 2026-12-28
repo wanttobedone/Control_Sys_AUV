@@ -19,4 +19,4 @@
     port: 17883
     vehicle_id: "auv2-lab"
     system_id: 1
-    status_timeout_ms: 750
+    status_timeout_ms: 1500
