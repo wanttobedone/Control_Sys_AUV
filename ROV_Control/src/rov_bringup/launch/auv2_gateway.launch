@@ -1,5 +1,5 @@
 <launch>
-  <!-- 独立读数，不占用 TELEM2，不启动另一个 Agent，也没有飞控发布者。 -->
+  <!-- 地面站要连的都从这里启动，包括艇况、手柄回显、动力和相机。串口 Agent 在 auv2_estimate.launch 里。 -->
   <!-- 网线直连时绑定 Jetson 地址，只接受指定笔记本。单机测试时两项均传 127.0.0.1。 -->
   <arg name="bind" default="192.168.58.2"/>
   <arg name="peer" default="192.168.58.1"/>
@@ -7,13 +7,19 @@
   <arg name="vehicle_id" default="auv2-lab"/>
   <arg name="origin" default="live"/>
   <arg name="use_sim_time" default="false"/>
-  <!-- 只随艇况启动回显。真实执行程序没有通往这里的开关。 -->
+  <!-- 手柄回显，监听 17882，只把混控结果发回地面站，不碰飞控。它每秒打 20 行，只写进日志，免得把动力的提示冲走。 -->
   <arg name="echo" default="true"/>
   <arg name="echo_port" default="17882"/>
   <!-- colcon 的纯 CMake 包将可执行文件装到 bin，由工作区 setup.bash 加入 PATH。 -->
   <arg name="echo_program" default="auv2_manual_echo"/>
-  <executable if="$(var echo)" name="manual_echo" output="screen" on_exit="shutdown"
+  <executable if="$(var echo)" name="manual_echo" output="log" on_exit="shutdown"
     cmd="$(var echo_program) --bind $(var bind) --peer $(var peer) --port $(var echo_port)"/>
+  <!-- USB 相机。uStreamer 把相机的 MJPEG 原样送到 8811，地面站网页直接取。没装或没接相机时只少画面，艇况和回显照常。 -->
+  <arg name="camera" default="/dev/video0"/>
+  <!-- 按四桨艇的 USB 相机算，720p 每秒 15 帧约 44 Mbit/s，百兆网线也有余量。确认是千兆后可改成 30。 -->
+  <arg name="camera_fps" default="15"/>
+  <executable name="camera" output="screen"
+    cmd="ustreamer --device $(var camera) --format MJPEG --resolution 1280x720 --desired-fps $(var camera_fps) --host $(var bind) --port 8811 --allow-origin *"/>
   <set_env name="FASTDDS_BUILTIN_TRANSPORTS" value="SHM"/>
   <node pkg="rov_auv2_gateway" exec="auv2_bridge_node" name="telemetry" namespace="auv2" output="screen" on_exit="shutdown">
     <param name="bind" value="$(var bind)" type="str"/>
@@ -22,5 +28,14 @@
     <param name="vehicle_id" value="$(var vehicle_id)" type="str"/>
     <param name="origin" value="$(var origin)" type="str"/>
     <param name="use_sim_time" value="$(var use_sim_time)" type="bool"/>
+  </node>
+  <!-- 动力，监听 17883。待命时不给飞控发任何指令，地面站点「连接动力」并同按双肩 2 秒才解锁。
+       Ctrl+C 时先停桨、请求上锁再退出。桨号、方向和限幅在 config/auv2_output.yaml。 -->
+  <node pkg="rov_auv2_output" exec="auv2_output_px4" name="auv2_output" namespace="auv2" output="screen"
+        respawn="true" respawn_delay="2.0">
+    <param from="$(find-pkg-share rov_bringup)/config/auv2_output.yaml"/>
+    <param name="bind" value="$(var bind)" type="str"/>
+    <param name="peer" value="$(var peer)" type="str"/>
+    <param name="vehicle_id" value="$(var vehicle_id)" type="str"/>
   </node>
 </launch>

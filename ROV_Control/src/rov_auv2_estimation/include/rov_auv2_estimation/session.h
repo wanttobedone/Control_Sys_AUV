@@ -4,128 +4,86 @@
 
 namespace rov_auv2
 {
-// 只读估计或录包会话。飞控状态参与静止初始化，不能给执行器授予权限。
-// 目前只支持 PX4 已完成源时钟换算的情况，绝不重复加 timesync 偏移。
+// 由 loadConfig() 从 YAML 填写。
 struct SessionConfig
 {
-  AdapterConfig adapter;
   EstimatorConfig estimator;
-  Time status_timeout_us = 1500000;
-  Time imu_gap_recovery_us = 2000000; // 以源时间判断两次单帧缺口之间的间隔
-  double pressure_variance_m2 = 0.0025;
-  Mat3 rotation_frd_dvl = Mat3::Identity();
-  bool dvl_enabled = false;
+  std::uint32_t water_id; // 外置水压计的设备号，0 为没有水压计
+  double density_kg_m3;
+  double pressure_variance_m2;
+  Time status_timeout_us;
+  bool dvl_enabled;
+  Mat3 rotation_frd_dvl;
 };
 
-struct PressureDiagnostic
+// 一个压力话题最近收到的原始读数，供查设备号和显示，不参与选源。
+struct PressureReading
 {
   RawBaro last;
   Time received_us = 0;
   std::uint64_t packets = 0;
-  std::uint32_t error_increase = 0;
-  bool counter_reset = false;
-  Check check = Check::Waiting;
+  Check check = Check::Waiting; // 只看这一帧读数本身能否换算成深度
 };
 
+// 本进程累计计数，只供查问题，不影响估计。
 struct Counters
 {
   std::uint64_t imu_packets = 0;
-  std::uint64_t imu_steps = 0;
-  std::uint64_t imu_rejected = 0;
-  std::uint64_t imu_without_lock = 0;
-  std::uint64_t stale_imu_packets = 0;
-  std::uint64_t imu_interruptions = 0;
-  std::uint64_t imu_interruptions_after_alignment = 0;
-  std::uint64_t imu_short_gaps = 0;
-  Time last_gap_missing_us = 0; // 最近一次获准近似的陀螺覆盖缺口
-  Time last_short_gap_us = 0;   // 缺口后第一帧的源时间，重置后保留
-  Check last_imu_fault = Check::Waiting;
-  Time last_imu_fault_us = 0;
-  std::uint64_t unequal_intervals = 0;
-  std::uint64_t pressure_packets = 0;
-  std::uint64_t depth_queued = 0;
-  std::uint64_t pressure_rejected = 0;
-  std::uint64_t clock_resets = 0;
-  std::uint64_t armed_reports = 0;
-  std::uint64_t status_packets = 0;
+  std::uint64_t imu_rejected = 0;      // 丢掉的帧，重复、乱序或数值不合法
+  std::uint64_t imu_short_gaps = 0;    // 中间丢过帧、按两端平均接着积分的次数
+  std::uint64_t imu_interruptions = 0; // 断流超过 imu_gap_us、倾角重新取的次数
+  Check last_imu_fault = Check::Ok;
+  Time last_imu_fault_us = 0; // Jetson 时间，0 为还没出过异常
 };
 
-// 不含 ROS 类型，串行回放和节点共用。调用者每次输出应根据当前时间取一次 estimate。
+// 把一帧帧传感器数据交给 AuvEskf，并记录最近一次结果和计数。
+// 不含 ROS 类型，实时节点和离线回放共用，由 px4_io.h 调用。
+// now_us 是收到消息时的 Jetson 时间，只用来判断多久没来数据。
 class EstimationSession
 {
 public:
   explicit EstimationSession(const SessionConfig &config);
-  Check onStatus(Time stamp_us, bool disarmed, Time now_us, bool known = true);
-  Check onImu(const RawImu &imu, Time now_us);
-  Check onAir(std::uint32_t device_id, Time sample_us, Time now_us);
-  Check onPressure(const RawBaro &baro, Time now_us);
-  Check onDvl(Time stamp_us, bool bottom_lock, const Vec3 &velocity_sensor,
-              const Mat3 &covariance_sensor, Time now_us);
-  void invalidateSource();
-  bool locked(Time now_us) const;
+  // known 为 false 表示飞控报了既非上锁也非解锁的状态。上锁状态只供显示，不影响估计。
+  void onStatus(bool disarmed, bool known, Time now_us);
+  Check onImu(const ImuSample &imu, Time now_us);
+  Check onPressure(const RawBaro &raw, Time now_us);
+  // velocity 和 covariance 在 DVL 自己的坐标系里，这里转到 FRD。
+  Check onDvl(Time stamp_us, bool bottom_lock, const Vec3 &velocity, const Mat3 &covariance);
+
+  // 超过 imu_gap_us 没收到 IMU 时，各有效位都为 false。再来一帧就恢复。
+  Estimate estimate(Time now_us) const;
   bool statusFresh(Time now_us) const;
-  bool airValid(Time now_us) const
-  {
-    return adapter_.airValid(now_us);
-  }
-  double surfacePa() const
-  {
-    return adapter_.surfacePa();
-  }
-  const std::array<PressureDiagnostic, 2> &pressureSources() const
-  {
-    return pressure_sources_;
-  }
-  Estimate estimate(Time now_us);
-  bool imuDegraded() const;
-  const Counters &counts() const
-  {
-    return counts_;
-  }
-  Check pressureCheck() const
-  {
-    return pressure_check_;
-  }
-  Check imuCheck() const
-  {
-    return imu_check_;
-  }
+  bool locked(Time now_us) const; // 飞控最近报告的是上锁
+  // 最近一帧的处理结果。收到过但已经停了时为 Timeout。
+  Check imuCheck(Time now_us) const;
+  Check pressureCheck(Time now_us) const;
   Check dvlCheck() const
   {
     return dvl_check_;
   }
-  std::uint32_t airId() const
+  const Counters &counts() const
   {
-    return air_id_;
+    return counts_;
+  }
+  const std::array<PressureReading, 2> &pressureReadings() const
+  {
+    return pressure_;
   }
 
 private:
-  void observeTime(Time now_us);
-  bool acceptSensors(Time now_us) const;
-  void loseLock();
-  void clearHistory(bool reset_filter = true);
-  void noteShortGap(Time stamp_us, Time missing_us);
-  Check interruptImu(Check cause, Time now_us, bool reset_filter = true);
+  bool imuAlive(Time now_us) const;
 
   SessionConfig cfg_;
-  Px4SampleAdapter adapter_;
   AuvEskf estimator_;
   Counters counts_;
-  std::array<PressureDiagnostic, 2> pressure_sources_;
-  Time last_receive_us_ = 0;
-  Time disarmed_since_us_ = 0;
-  Time last_imu_us_ = 0; // 最新接纳的原始 IMU 源时刻，重复或迟到包不能刷新它
-  Time recovery_start_us_ = 0;
-  bool ever_aligned_ = false; // 一次启动只区分一次初始对齐，重新对齐不能清除运行故障
-  Time status_us_ = 0;
-  Time water_fault_us_ = 0;
-  Time dvl_fault_us_ = 0;
+  std::array<PressureReading, 2> pressure_; // 下标为话题序号
+  Time imu_received_us_ = 0;                // 最近一帧用上的 IMU
+  Time pressure_received_us_ = 0;           // 最近一帧外置水压
+  Time status_received_us_ = 0;
   bool disarmed_ = false;
   bool status_known_ = false;
-  bool imu_interrupted_ = false;
-  std::uint32_t air_id_ = 0;
-  Check pressure_check_ = Check::Waiting;
   Check imu_check_ = Check::Waiting;
+  Check pressure_check_ = Check::Waiting;
   Check dvl_check_ = Check::Waiting;
 };
 } // namespace rov_auv2

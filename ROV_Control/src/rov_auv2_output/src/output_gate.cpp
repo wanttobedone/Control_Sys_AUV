@@ -12,7 +12,7 @@ namespace
 constexpr TimeMs kPrimeMs = 1100;
 constexpr TimeMs kHoldMs = 2000;
 constexpr TimeMs kReplyTimeoutMs = 2000;
-// 飞控命令按 best effort 投递。只对撤销动力的普通上锁重发，整个窗口仍限两秒。
+// 飞控命令按 best effort 投递。只对撤销动力的上锁重发，整个窗口仍限两秒。
 constexpr TimeMs kLockRetryMs = 500;
 constexpr unsigned kNeutralFrames = 5;
 } // namespace
@@ -87,7 +87,7 @@ unsigned OutputGate::heldMs(TimeMs now) const
 
 bool OutputGate::resetSession(TimeMs now)
 {
-  // 首次接管不改变已有的飞控状态。旧会话的停止帧和普通上锁窗口必须独立收完。
+  // 首次接管不改变已有的飞控状态。旧会话的停止帧和上锁窗口必须独立收完。
   if (stopped_at_ < 0)
   {
     return input_at_ < 0;
@@ -125,7 +125,7 @@ void OutputGate::lock(TimeMs now, bool explicit_press)
   {
     return;
   }
-  // 网页已确认的动力会话中，即便是其它设备解锁，X 也可请求普通上锁。
+  // 网页已确认的动力会话中，即便是其它设备解锁，X 也可请求上锁。
   // 新一次 X 或网页退出不能用操作前缓存的上锁报告确认。持续按住则沿用本轮的
   // 已确认状态。取消尚未发出的模式切换时，没有接管过就不必另发上锁。
   const bool first_press = explicit_press && !lock_sequence_;
@@ -151,7 +151,7 @@ void OutputGate::stop(const std::string &reason, TimeMs now)
   // 中立帧只能在本程序仍持有输出时提交。上锁请求另行处理，失去 Offboard、
   // 进入保护或命令未获确认时也必须尽力上锁。仅已接管的会话能到达此处的退出分支。
   // 收到合法的 TAKE 就已进入动力会话。第一条 POLL 的应答可能永远不到，
-  // 不能用“收过杆量”作为上锁条件。外部已解锁或锁态不明时仍请求普通上锁。
+  // 不能用“收过杆量”作为上锁条件。外部已解锁或锁态不明时仍请求上锁。
   // 端口探测、握手失败和待命均由 OutputNode 挡在这里之前。
   const bool operator_exit = reason == "operator_stop";
   const bool need_lock =
@@ -179,7 +179,7 @@ void OutputGate::onAck(Request command, bool accepted, TimeMs now)
   {
     if (command == Request::Disarm)
     {
-      // PX4 可能暂时拒绝普通上锁。继续保持零量、等真实锁态，绝不改成强制请求。
+      // 上锁请求被拒绝时继续保持零量，按时重发，等真实锁态。
       if (stopped_at_ < 0)
       {
         reason_ = "disarm_rejected";

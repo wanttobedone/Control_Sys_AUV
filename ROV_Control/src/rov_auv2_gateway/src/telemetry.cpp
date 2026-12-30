@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <regex>
 #include <stdexcept>
 
@@ -10,13 +9,86 @@ namespace rov_auv2::gateway
 {
 namespace
 {
-constexpr TimeUs kLifetimeUs = 250000;
-constexpr TimeUs kMaxLeadUs = 2000; // 估计输入允许的最大对时超前量
+using Water = rov_auv2_estimation::msg::PressureSource;
+
+constexpr int kLifetimeMs = 250; // 与地面站 auv2_link.py 的 TOPICS 一致，要改得两边一起改
 constexpr double kDegree = 180.0 / 3.14159265358979323846;
 
-Json::Value finiteOrNull(double value)
+// 以下四个函数各填一组的 data。valid 为 false 时测量值写 null，不留旧数。
+
+Json::Value estimatorData(const Report &r, bool valid)
 {
-  return std::isfinite(value) ? Json::Value(value) : Json::Value{};
+  const bool status = valid && r.status_fresh; // 不知道飞控是否上锁时，disarmed 为 null
+  Json::Value out;
+  out["status_fresh"] = status;
+  out["disarmed"] = status ? Json::Value(r.disarmed_fresh) : Json::Value{};
+  out["absolute_heading_valid"] = valid && r.absolute_heading_valid;
+  out["xy_valid"] = valid && r.xy_valid;
+  out["imu_check"] = r.imu_check;
+  out["pressure_check"] = r.pressure_check;
+  out["imu_short_gaps"] = Json::UInt64(r.imu_short_gaps);
+  out["imu_interruptions"] = Json::UInt64(r.imu_interruptions);
+  out["last_imu_fault"] = r.last_imu_fault;
+  out["last_imu_fault_us"] = Json::Int64(r.last_imu_fault_us);
+  out["reset_count"] = Json::UInt64(r.reset_count);
+  out["depth_reset_count"] = r.depth_reset_count;
+  return out;
+}
+
+// 机体 FRD 到局部系的四元数，按 Z-Y-X 分解成度。没有绝对航向时 yaw_deg 为 null。
+Json::Value attitudeData(const Report &r, bool valid)
+{
+  Json::Value out;
+  out["roll_deg"] = out["pitch_deg"] = out["yaw_deg"] = Json::Value{};
+  if (!valid)
+  {
+    return out;
+  }
+  const auto &q = r.q_local_frd;
+  out["roll_deg"] =
+      kDegree * std::atan2(2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y));
+  out["pitch_deg"] = kDegree * std::asin(std::clamp(2 * (q.w * q.y - q.z * q.x), -1.0, 1.0));
+  if (r.absolute_heading_valid)
+  {
+    out["yaw_deg"] =
+        kDegree * std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+  }
+  return out;
+}
+
+Json::Value depthData(const Report &r, bool valid)
+{
+  Json::Value out;
+  out["depth_m"] = valid ? Json::Value(r.depth_m) : Json::Value{};
+  out["vertical_speed_m_s"] = valid ? Json::Value(r.vertical_speed_m_s) : Json::Value{};
+  return out;
+}
+
+// 设备号、参考气压和错误计数在无效时也保留，查线用得上。
+Json::Value pressureData(const Report &r, const Water *water, bool valid)
+{
+  Json::Value out;
+  out["device_id"] = r.water_device_id;
+  out["surface_pa"] = r.surface_pa;
+  out["error_count"] = water ? Json::Value(water->error_count) : Json::Value{};
+  out["pressure_pa"] = valid ? Json::Value(water->pressure_pa) : Json::Value{};
+  out["temperature_c"] = valid && std::isfinite(water->temperature_c)
+                             ? Json::Value(water->temperature_c)
+                             : Json::Value{};
+  return out;
+}
+
+// 按设备号找外置水压计，与它占哪个话题无关。没有配置或还没收到时返回空指针。
+const Water *findWater(const Report &r)
+{
+  for (const auto &source : r.pressure_sources)
+  {
+    if (r.water_device_id != 0 && source.device_id == r.water_device_id)
+    {
+      return &source;
+    }
+  }
+  return nullptr;
 }
 } // namespace
 
@@ -36,224 +108,52 @@ Summary::Summary(const std::string &vehicle, const std::string &boot, const std:
   identity_["capabilities"].append("telemetry");
 }
 
-void Summary::invalidate(const std::string &reason)
+void Summary::onEstimate(const Report &report, TimeUs now_us)
 {
-  first_ = true;
-  for (auto &sample : samples_)
-  {
-    sample = Sample{};
-    sample.reason = reason;
-  }
+  last_ = report;
+  received_us_ = now_us;
 }
 
-void Summary::updateSample(Index i, TimeUs stamp, bool valid, Json::Value data,
-                           const std::string &reason, TimeUs ros_us, TimeUs steady_us)
+std::string Summary::buildTelemetry(TimeUs now_us)
 {
-  auto &s = samples_[i];
-  // 从真实采样时刻计算初始在途时间。相同源戳绝不续期，失效通知优先于去重。
-  const bool stamp_ok =
-      ros_us > 0 && stamp > 0 && stamp - ros_us <= kMaxLeadUs && ros_us - stamp < kLifetimeUs;
-  if (stamp > 0 && stamp < s.source)
-  {
-    s = Sample{};
-    s.reason = "time_reset";
-    return;
-  }
-  if (stamp > s.source && stamp_ok)
-  {
-    s.source = stamp;
-    s.updated = steady_us;
-    s.initial_age = std::max<TimeUs>(0, ros_us - stamp);
-    s.valid = valid;
-  }
-  else if (!valid || !stamp_ok)
-  {
-    s.valid = false;
-  }
-  else if (i != Estimator)
-  {
-    return;
-  }
-  // 诊断包含独立的飞控状态位，可以在 IMU 未对齐或暂时不更新时改变。
-  s.reason = s.valid ? "ok" : (!valid ? reason : "stale_or_clock");
-  s.data = std::move(data);
-}
+  const Report &r = last_;
+  const TimeUs age_ms = received_us_ == 0 ? kLifetimeMs : (now_us - received_us_) / 1000;
+  const bool alive = age_ms < kLifetimeMs;
 
-void Summary::onEstimate(const Report &r, TimeUs ros_us, TimeUs steady_us)
-{
-  if (!r.sources_consistent || r.header.frame_id != "auv2_local_frd" || r.header.stamp.sec < 0 ||
-      r.header.stamp.nanosec >= 1000000000u)
-  {
-    invalidate("source_conflict");
-    return;
-  }
-  const TimeUs stamp = TimeUs(r.header.stamp.sec) * 1000000 + r.header.stamp.nanosec / 1000;
-  if (!first_ && (r.clock_resets != clocks_ || (stamp > 0 && stamp < samples_[Attitude].source) ||
-                  (r.report_us > 0 && r.report_us < samples_[Estimator].source)))
-  {
-    // 下一条新会话可以从较小的时间戳重新开始，不一直等待旧水位。
-    invalidate("estimator_reset");
-    return;
-  }
-  const bool filter_reset = !first_ && r.reset_count != resets_;
-  const bool depth_reset = !first_ && depth_resets_ != r.depth_reset_count;
-  resets_ = r.reset_count;
-  clocks_ = r.clock_resets;
-  depth_resets_ = r.depth_reset_count;
-  first_ = false;
-
-  Json::Value status;
-  status["status_fresh"] = r.status_fresh;
-  status["disarmed"] = r.status_fresh ? Json::Value(r.disarmed_fresh) : Json::Value{};
-  status["reset_count"] = Json::UInt64(r.reset_count);
-  status["imu_degraded"] = r.imu_degraded;
-  status["imu_interruptions"] = Json::UInt64(r.imu_interruptions);
-  status["last_imu_fault"] = r.last_imu_fault;
-  status["last_imu_fault_us"] = Json::Int64(r.last_imu_fault_us);
-  status["clock_resets"] = Json::UInt64(r.clock_resets);
-  status["stale_imu_packets"] = Json::UInt64(r.stale_imu_packets);
-  status["imu_short_gaps"] = Json::UInt64(r.imu_short_gaps);
-  status["tilt_motion_skips"] = Json::UInt64(r.tilt_motion_skips);
-  status["tilt_degraded"] = r.tilt_degraded;
-  status["tilt_weak_updates"] = Json::UInt64(r.tilt_weak_updates);
-  status["depth_reset_count"] = r.depth_reset_count;
-  status["imu_check"] = r.imu_check;
-  status["pressure_check"] = r.pressure_check;
-  status["absolute_heading_valid"] = r.absolute_heading_valid;
-  status["xy_valid"] = r.xy_valid;
-  // 诊断周期与 IMU 源时刻分开。对齐前、IMU 中断时仍能看到飞控上锁状态。
-  status["attitude_valid"] = r.attitude_valid;
-  updateSample(Estimator, r.report_us, r.report_us > 0, status, "no_report", ros_us, steady_us);
-  if (filter_reset)
-  {
-    // 仅滤波器重置（如 IMU 中断）时保留新鲜的飞控诊断，只作废姿态、深度与水压缓存。
-    for (const Index i : std::array<Index, 3>{Attitude, Depth, Pressure})
-    {
-      samples_[i] = Sample{};
-      samples_[i].reason = "estimator_reset";
-    }
-    return;
-  }
-
-  // 机体 FRD 到局部系，按 Z-Y-X 分解。四元数不可信时不用单位四元数冒充水平。
-  const auto &q = r.q_local_frd;
-  const double n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  const bool pose_ok = r.attitude_valid && std::isfinite(n2) && std::abs(n2 - 1) < .001;
-  Json::Value pose(Json::objectValue);
-  if (pose_ok)
-  {
-    pose["roll_deg"] =
-        kDegree * std::atan2(2 * (q.w * q.x + q.y * q.z), n2 - 2 * (q.x * q.x + q.y * q.y));
-    pose["pitch_deg"] = kDegree * std::asin(std::clamp(2 * (q.w * q.y - q.z * q.x) / n2, -1., 1.));
-    pose["yaw_deg"] = r.absolute_heading_valid
-                          ? finiteOrNull(kDegree * std::atan2(2 * (q.w * q.z + q.x * q.y),
-                                                              n2 - 2 * (q.y * q.y + q.z * q.z)))
-                          : Json::Value{};
-  }
-  updateSample(Attitude, stamp, pose_ok, pose, "attitude_invalid", ros_us, steady_us);
-
-  Json::Value depth;
-  depth["depth_m"] = finiteOrNull(r.depth_m);
-  depth["vertical_speed_m_s"] = finiteOrNull(r.vertical_speed_m_s);
-  if (depth_reset)
-  {
-    samples_[Depth] = Sample{};
-    samples_[Depth].reason = "depth_reset";
-  }
-  else
-  {
-    const auto time = r.last_depth_us <= std::uint64_t(std::numeric_limits<TimeUs>::max())
-                          ? static_cast<TimeUs>(r.last_depth_us)
-                          : 0;
-    updateSample(Depth, time, r.depth_valid && std::isfinite(r.depth_m), depth, "depth_invalid",
-                 ros_us, steady_us);
-  }
-
-  // 以明确设备号选水压，禁止按“第 1 个实例”兜底。空气源切换和设备冲突均要撤值。
-  const rov_auv2_estimation::msg::PressureSource *water = nullptr;
-  for (const auto &p : r.pressure_sources)
-  {
-    if (p.packets && r.water_device_id && p.device_id == r.water_device_id)
-    {
-      if (water)
-      {
-        water = nullptr;
-        break;
-      }
-      water = &p;
-    }
-  }
-  Json::Value baro;
-  baro["device_id"] = r.water_device_id;
-  baro["surface_pa"] = finiteOrNull(r.surface_pa);
-  baro["air_device_id"] = r.air_device_id;
-  if (water)
-  {
-    baro["pressure_pa"] = finiteOrNull(water->pressure_pa);
-    baro["error_count"] = water->error_count;
-    baro["temperature_c"] = finiteOrNull(water->temperature_c);
-  }
-  const bool water_ok = water && water->check == "ok" && r.air_selection_valid &&
-                        r.air_device_id != 0 && r.air_device_id != r.water_device_id &&
-                        (!water->external_known || water->is_external) && !water->counter_reset &&
-                        water->error_increase == 0 && std::isfinite(water->pressure_pa) &&
-                        water->pressure_pa > 0 && std::isfinite(r.surface_pa) && r.surface_pa > 0;
-  updateSample(Pressure, water ? water->sample_us : 0, water_ok, baro, "water_source_invalid",
-               ros_us, steady_us);
-}
-
-std::string Summary::buildTelemetry(TimeUs now)
-{
-  auto root = identity_;
+  Json::Value root = identity_;
   root["seq"] = Json::UInt64(++sequence_);
-  const std::array<const char *, 4> names{"auv_estimator", "auv_attitude", "auv_depth",
-                                          "auv_pressure"};
-  for (std::size_t i = 0; i < names.size(); ++i)
+  // sample_us 是这组数据真实的采样时刻。地面站看它有没有变，判断是新数据还是重发。
+  // why 是报告正常、但这一组无效时的原因。
+  const auto add = [&](const char *name, TimeUs sample_us, bool valid, const std::string &why,
+                       const Json::Value &data)
   {
-    const auto &s = samples_[i];
-    auto &out = root["samples"][names[i]];
-    const auto age =
-        (s.source > 0 && now >= s.updated) ? now - s.updated + s.initial_age : kLifetimeUs;
-    const bool fresh = age >= 0 && age < kLifetimeUs;
-    out["sample_us"] = Json::Int64(s.source);
-    out["age_ms"] = Json::Int64(std::clamp<TimeUs>(age / 1000, 0, 4294967295LL));
-    out["ttl_ms"] = int(kLifetimeUs / 1000);
-    out["valid"] = s.valid && fresh;
-    out["reason"] = s.valid && !fresh ? "stale" : s.reason;
-    auto &data = out["data"];
-    data = s.data;
-    if (!s.valid || !fresh)
-    {
-      if (i == Estimator)
-      {
-        data["status_fresh"] = false;
-        data["disarmed"] = Json::Value{};
-        data["attitude_valid"] = false;
-        data["absolute_heading_valid"] = false;
-        data["xy_valid"] = false;
-      }
-      if (i == Attitude)
-      {
-        data["roll_deg"] = data["pitch_deg"] = data["yaw_deg"] = Json::Value{};
-      }
-      if (i == Depth)
-      {
-        data["depth_m"] = data["vertical_speed_m_s"] = Json::Value{};
-      }
-      if (i == Pressure)
-      {
-        data["pressure_pa"] = data["temperature_c"] = Json::Value{};
-      }
-    }
-  }
-  // 姿态样本失效或超龄时，同帧诊断不能继续宣称姿态、绝对航向或水平定位有效。
-  if (!root["samples"]["auv_attitude"]["valid"].asBool())
-  {
-    auto &status = root["samples"]["auv_estimator"]["data"];
-    status["attitude_valid"] = false;
-    status["absolute_heading_valid"] = false;
-    status["xy_valid"] = false;
-  }
+    auto &out = root["samples"][name];
+    out["sample_us"] = Json::Int64(sample_us);
+    out["age_ms"] = Json::Int64(age_ms);
+    out["ttl_ms"] = kLifetimeMs;
+    out["valid"] = valid;
+    out["reason"] = valid ? "ok" : (received_us_ == 0 ? "waiting" : (alive ? why : "stale"));
+    out["data"] = data;
+  };
+
+  // 姿态和深度都对应最近一帧 IMU 的时刻。
+  const TimeUs stamp_us = TimeUs(r.header.stamp.sec) * 1000000 + r.header.stamp.nanosec / 1000;
+  const bool attitude = alive && r.attitude_valid;
+  const bool depth = alive && r.depth_valid;
+  add("auv_estimator", r.report_us, alive, "", estimatorData(r, alive));
+  add("auv_attitude", stamp_us, attitude, r.imu_check, attitudeData(r, attitude));
+  // 姿态无效时深度跟着无效，写 IMU 的原因。水压正常而深度无效，是在等下一次水压。
+  const std::string depth_why = !r.attitude_valid          ? r.imu_check
+                                : r.pressure_check == "ok" ? "waiting"
+                                                           : r.pressure_check;
+  add("auv_depth", stamp_us, depth, depth_why, depthData(r, depth));
+
+  const Water *water = findWater(r);
+  const bool pressure =
+      alive && water != nullptr && water->check == "ok" && r.pressure_check != "timeout";
+  add("auv_pressure", water ? water->sample_us : 0, pressure, r.pressure_check,
+      pressureData(r, water, pressure));
+
   Json::StreamWriterBuilder writer;
   writer["indentation"] = "";
   return Json::writeString(writer, root) + "\n";

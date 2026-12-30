@@ -1,19 +1,12 @@
 #!/bin/bash
-# 由 auv2@.service 分别启动。估计与串口共享同一实例，回显和动力各自独立。
-# 退出码 78 表示参数表缺失或有误，或者没装实桨版。重启解决不了，systemd 不再重试。
+# 由 auv2@.service 分别启动 estimate 和 gateway。串口 Agent 在 estimate 里，艇况、回显、动力和相机在 gateway 里。
+# 退出码 78 表示实例名不对。重启解决不了，systemd 不再重试。
 set -e
 cd /home/nvidia/Desktop/main/Control_Sys_AUV/ROV_Control
 role=${1:-}
-# 直接读取本次检出的映射。不能回退到旧的 /etc 文件或上一次编译安装的副本。
-config="$PWD/src/rov_bringup/config/auv2_output.yaml"
 case "$role" in
   estimate|gateway) ;;
-  output)
-    if [[ ! -s "$config" || ! -r "$config" ]]; then
-      echo "找不到参数表 $config，动力服务没有启动。" >&2
-      exit 78
-    fi ;;
-  *) echo "仅支持 estimate、gateway、output 三个实例。" >&2; exit 78 ;;
+  *) echo "只有 estimate 和 gateway 两项，动力已经在 gateway 里。" >&2; exit 78 ;;
 esac
 
 source /opt/ros/jazzy/setup.bash
@@ -48,22 +41,4 @@ if [[ "$role" == estimate ]]; then
   fi
   exec ros2 launch rov_bringup auv2_estimate.launch
 fi
-
-if [[ "$role" == gateway ]]; then
-  exec ros2 launch rov_bringup auv2_gateway.launch
-fi
-
-# 默认构建不带实桨程序。不运行 dry 冒充待命，不从普通回显读取执行指令。
-if ! prefix=$(ros2 pkg prefix rov_auv2_output); then
-  echo "未安装 rov_auv2_output，动力服务保持关闭。" >&2
-  exit 78
-fi
-program="$prefix/lib/rov_auv2_output/auv2_output_px4"
-profile="$prefix/share/rov_auv2_output/output_profile"
-# 旧构建的可执行文件可能残留。禁止仅凭文件存在就开启待命。
-if [[ ! -x "$program" || ! -r "$profile" ]] || [[ "$(<"$profile")" != "AUV2/3 live" ]]; then
-  echo "本次安装未启用 AUV2/3 实桨程序，动力服务保持关闭。" >&2
-  exit 78
-fi
-echo "AUV2 output 读取 $config"
-exec "$program" --ros-args --params-file "$config"
+exec ros2 launch rov_bringup auv2_gateway.launch

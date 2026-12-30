@@ -12,6 +12,7 @@
   <exec_depend>rov_auv2_estimation</exec_depend>
   <exec_depend>rov_auv2_gateway</exec_depend>
   <exec_depend>rov_auv2_manual</exec_depend>
+  <exec_depend>rov_auv2_output</exec_depend>
   <exec_depend>usb_cam</exec_depend>
   <exec_depend>compressed_image_transport</exec_depend>
   <exec_depend>ustrov_sim</exec_depend>

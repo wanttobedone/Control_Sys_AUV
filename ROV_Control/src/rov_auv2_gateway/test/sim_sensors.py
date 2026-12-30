@@ -6,7 +6,7 @@ import time
 
 import rclpy
 from rclpy.signals import SignalHandlerOptions
-from px4_msgs.msg import SensorBaro, SensorCombined, VehicleAirData, VehicleStatus
+from px4_msgs.msg import SensorBaro, SensorCombined, VehicleStatus
 
 
 def run():
@@ -23,7 +23,6 @@ def run():
     node = rclpy.create_node("auv2_sim_samples", use_global_arguments=False)
     imu = node.create_publisher(SensorCombined, "/auv2_test/imu", 20)
     state = node.create_publisher(VehicleStatus, "/auv2_test/status", 5)
-    air = node.create_publisher(VehicleAirData, "/auv2_test/air", 5)
     pressure = [node.create_publisher(SensorBaro, f"/auv2_test/baro{i}", 5) for i in range(2)]
     try:
         tick_ns = time.monotonic_ns if simulate_time else time.time_ns
@@ -50,24 +49,19 @@ def run():
                 clock.clock.sec, clock.clock.nanosec = sec, us * 1000
                 clock_pub.publish(clock)
             if k % 40 == 0:
-                # 先给足上锁静止对齐时间，再定期切换状态。仅供估计器跨状态测试。
+                # 每 15 s 切换一次上锁和解锁，看页面显示是否跟上，姿态不应受影响。
                 armed = k % 6000 >= 3000
                 state.publish(VehicleStatus(timestamp=stamp, arming_state=(
                     VehicleStatus.ARMING_STATE_ARMED if armed else VehicleStatus.ARMING_STATE_DISARMED)))
-            if k % 20 == 0:
-                air.publish(VehicleAirData(timestamp=stamp, timestamp_sample=stamp, baro_device_id=4028193))
             z = SensorCombined(timestamp=stamp, gyro_integral_dt=5000, accelerometer_integral_dt=5000)
             z.accelerometer_m_s2[2] = -9.81
             imu.publish(z)
             if k % 10 == 0:
                 for i, device in enumerate((4028193, 5142033)):
                     # 模拟水深 0.10 m。让外压比发布时刻早 8860 微秒，覆盖迟到融合。
-                    sample = SensorBaro(timestamp=stamp, timestamp_sample=stamp - i * 8860,
-                                        device_id=device, pressure=102281. if i else 101000.,
-                                        temperature=22.)
-                    if hasattr(sample, "is_external"):
-                        sample.is_external = bool(i)
-                    pressure[i].publish(sample)
+                    pressure[i].publish(SensorBaro(
+                        timestamp=stamp, timestamp_sample=stamp - i * 8860, device_id=device,
+                        pressure=102281. if i else 101000., temperature=22.))
             k += 1
     except KeyboardInterrupt:
         pass

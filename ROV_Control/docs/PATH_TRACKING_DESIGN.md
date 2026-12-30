@@ -875,9 +875,9 @@ C 的地图输入应写明：规划器先收到一张将柱位标为自由的人
 
 <a id="auv2-pid"></a>
 
-#### 八桨手柄开环、首个 PID 闭环与两个工作区（2026-12-25 更新）
+#### 八桨手柄开环、首个 PID 闭环与两个工作区（2026-12-29 更新）
 
-**顺序。** 12 月 18 日已完成[离线适配、ESKF、物理推力分配与测试](../README.md#auv2-offline)，候选 DDS 表已通过生成核对。12 月 22 日用户确定优先打通手柄开环。八路回显已在 MEE 和 Jetson 分别通过本机回环测试。本轮在 MEE 上联调了笔记本客户端、模拟输入、遥测和逐桨执行软件。真实网线、手柄、飞控输出和 PID 仍待验证或开发。PID 是首个自动闭环，受控轴取决于实装推进能力与对应观测的质量。
+**顺序。** 12 月 18 日已完成[离线适配、ESKF、物理推力分配与测试](../README.md#auv2-offline)，候选 DDS 表已通过生成核对。12 月 22 日用户确定优先打通手柄开环。八路回显已在 MEE 和 Jetson 分别通过本机回环测试。MEE 已联调笔记本客户端、模拟输入、遥测和逐桨执行软件。12 月 28 日水池和 29 日水库两次整艇系缆下水，均通过真实手柄、笔记本、网线、Jetson 和飞控开环驱动八桨。29 日新版估计器和强制上锁仅在 MEE 验证。首个自动闭环 PID 待开发，受控轴待定。
 
 <a id="auv2-manual"></a>
 
@@ -918,21 +918,21 @@ ECHO/1 41 ready 0 0 0 0 0 0 0 0
 
 USTROV 的[角速度控制器](../../USTROV/ustrov_ws/src/ustrov_control/src/rate_control/rate_controller.cpp)已有三轴角速度 PID 和前馈。[PlanarTracker](../src/rov_control_core/src/tracking/planar_tracker.cpp) 是自研 Hippo 水平跟踪基线，使用 PD 和前馈，输出前向力与三轴力矩。两者保留，八桨另设自己的受控轴、限幅和增益。
 
-**从观测到八路输出。** 表内自研路径相对 `ROV_Control/src`。已经实现的估计与分配分别验证，当前两者之间没有控制节点。
+**从观测到八路输出。** 表内自研路径相对 `ROV_Control/src`。估计与物理推力分配已分别验证。手柄开环使用独立混控，未接入 `Auv2Allocator`。自动控制节点、目标输入和人工接管逻辑待开发。
 
 | 责任 | 位置和进度 | 输入和输出 |
 |---|---|---|
-| 采集与上行 | PX4 的驱动与 [DDS 附加表](../px4/auv2/msg/dds_topics.yaml)，`rov_auv2_estimation` 的 `px4_io.h` 与 `px4_sample_adapter.cpp` | 实包验证 IMU。按设备号选水压并监视空气选源，外置探头已有空气中实包，浸深待验。A50 先定义对底速度接口。 |
+| 采集与上行 | PX4 的驱动与 [DDS 附加表](../px4/auv2/msg/dds_topics.yaml)，`rov_auv2_estimation` 的 `px4_io.h` 与 `px4_sample_adapter.cpp` | 实包验证 IMU。按设备号选水压，外置探头已有空气中实包，浸深待验。A50 先定义对底速度接口。 |
 | 主估计 | [rov_auv2_estimation](../src/rov_auv2_estimation/) 中的 `EstimationSession` 和 `AuvEskf` | IMU 预测、压力深度和对底速度更新。`state/eskf/estimate` 单独报告姿态、深度、速度、XY 与绝对航向有效性。水面 GPS 另接。见[估计节点](#jetson-estimation-plan)。 |
 | PID（待开发） | `rov_control_core` 新增 `auv_pid.h/.cpp`，`rov_control_ros` 新增 `auv_pid_node.h/.cpp` | ROS 节点核对目标、状态时效和所需观测。纯计算层按受控轴算出机体系三向力（N）和三轴力矩（N·m）的期望值。分配后用可实现值与期望值的差抑制积分累积。 |
 | 八桨分配与标定 | [Auv2Allocator](../src/rov_control_core/src/tracking/auv2_allocator.cpp) 和 [八桨几何](../src/rov_bringup/config/auv2_thrusters.yaml)已离线验证 | 输入 FRD 合力与力矩，输出按 T1–T8 顺序的物理推力（N）、触界标记、可实现值和请求减可实现值。标定后再按逐桨曲线换成归一化命令，写入 [ActuatorControls.control](../../USTROV/ustrov_ws/src/ustrov_control_msgs/msg/ActuatorControls.msg)。 |
-| 下行与接线（实物待核） | 开环已实现 [rov_auv2_output](../src/rov_auv2_output/)，没有复用四桨执行桥的默认状态接口和方向表。 | Jetson 把 T1–T8 的相对指令映射到 Motor1–8，Pixhawk 按输出功能和实际接线生成电调信号。 |
+| 下行与接线（整艇已下水，逐桨映射待核） | 开环已实现 [rov_auv2_output](../src/rov_auv2_output/)，没有复用四桨执行桥的默认状态接口和方向表。 | Jetson 把 T1–T8 的相对指令映射到 Motor1–8，Pixhawk 按输出功能和实际接线生成电调信号。 |
 
 **换线示例。** 八桨程序按物理桨查 Motor。若 T3 对应 Motor6，则 `motor[2] = 6`，整张表为 1 到 8 的排列。再查 PX4 哪个端口分配到 Motor6。四桨 USTROV 的 `motor_input_indices` 查表方向相反，不直接复制。换端口只处理输出对应关系，移动桨位或改变安装轴向才需重算几何。符号仅补偿一次。示例不代表实艇接线。
 
-**八桨 6C 实机通道（2026-12-22）。** 现场计划使用 [FMU PWM OUT（AUX）](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports)，推进器与[四桨实艇](../README.md#rov-pwm-history)同款、内置电调。用户确认八桨尚未接线。目标是桨号、信号端子、AUX 和 Motor 同号。设 k 为 1 至 8 的纸面桨号，桨 Tk 的正向力按几何表定义。建议 Jetson 数组下标 k−1 对应 Motor k，目标为 AUX k（6C 十针座第 k+1 脚），经独立端子 Sk 到该桨信号输入。1 脚舵机电源隔离，10 脚提供普通共地 PWM 的信号地。几何正方向与电调信号方向分开核验。上锁台架实际读到 `PWM_AUX_FUNC1` 至 `8` 全为 0，`PWM_MAIN_FUNC1` 至 `8` 依次为 101 至 108。当日八个 Motor 功能在 MAIN。12 月 25 日的迁移与线束核对见[隔离台架记录](../README.md#auv2-bench-settings)。新旧构建均支持 8 路普通 PWM。AUX1–4、5–6、7–8 分属 TIM0、TIM1、TIM2 参数组。本次导出三组都设为 400 Hz。AUX 当日上锁设定 1000 µs，MAIN 为 1500 µs。`PWM_MAIN_REV=252` 对应 MAIN 第 3–8 路反向，不能移作新接线方向依据。启用 AUX 前先核对上锁、失联和双向零输入的处理，避免在 MAIN、AUX 上重复分配。供货图的 PWM 脉宽 1–2 ms 未给出中立点、死区、频率或失信号行为。四桨曾使用的 1500 µs 是上锁配置。卖家的「±50 以内」缺少明确的起转判据，不写入混控或执行桥。先在动力与推进器信号隔离的条件下查波形，不把回显中的零直接当成停转脉宽。
+**八桨 6C 实机通道（2026-12-22）。** 现场计划使用 [FMU PWM OUT（AUX）](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports)，推进器与[四桨实艇](../README.md#rov-pwm-history)同款、内置电调。用户确认 12 月 22 日八桨尚未接线。目标是桨号、信号端子、AUX 和 Motor 同号。设 k 为 1 至 8 的纸面桨号，桨 Tk 的正向力按几何表定义。建议 Jetson 数组下标 k−1 对应 Motor k，目标为 AUX k（6C 十针座第 k+1 脚），经独立端子 Sk 到该桨信号输入。1 脚舵机电源隔离，10 脚提供普通共地 PWM 的信号地。几何正方向与电调信号方向分开核验。上锁台架实际读到 `PWM_AUX_FUNC1` 至 `8` 全为 0，`PWM_MAIN_FUNC1` 至 `8` 依次为 101 至 108。当日八个 Motor 功能在 MAIN。12 月 25 日的迁移与线束核对见[隔离台架记录](../README.md#auv2-bench-settings)。新旧构建均支持 8 路普通 PWM。AUX1–4、5–6、7–8 分属 TIM0、TIM1、TIM2 参数组。本次导出三组都设为 400 Hz。AUX 当日上锁设定 1000 µs，MAIN 为 1500 µs。`PWM_MAIN_REV=252` 对应 MAIN 第 3–8 路反向，不能移作新接线方向依据。启用 AUX 前先核对上锁、失联和双向零输入的处理，避免在 MAIN、AUX 上重复分配。供货图的 PWM 脉宽 1–2 ms 未给出中立点、死区、频率或失信号行为。四桨曾使用的 1500 µs 是上锁配置。卖家的「±50 以内」缺少明确的起转判据，不写入混控或执行桥。先在动力与推进器信号隔离的条件下查波形，不把回显中的零直接当成停转脉宽。
 
-**启动与验证。** `rov_bringup/launch/auv2_estimate.launch` 一条命令启动串口 Agent 和只读估计，用法见 [README §18.4](../README.md#auv2-live)。手柄开环之后，自动控制拟用 `auv2_pid.launch` 加载 `auv2_pid.yaml` 和 `auv2_thrusters.yaml`。首轮 PID 拟只记录计算结果，不发布执行指令。当前开环程序不请求模式和解锁，PX4 保留状态检查。每艇只允许一个节点发布逐桨命令。[四桨默认混控](../../USTROV/ustrov_ws/src/ustrov_control/config/actuator_mixer/ustrov_default.yaml)后四行全零，八桨分配启用时不启动该混控，也不套用包含它的整套四桨入口。
+**启动与验证。** `rov_bringup/launch/auv2_estimate.launch` 一条命令启动串口 Agent 和只读估计，用法见 [README §18.4](../README.md#auv2-live)。手柄开环之后，自动控制拟用 `auv2_pid.launch` 加载 `auv2_pid.yaml` 和 `auv2_thrusters.yaml`。首轮 PID 拟只记录计算结果，不发布执行指令。手柄开环随 `auv2_gateway.launch` 启动，PX4 保留状态检查。每艇只允许一个节点发布逐桨命令。[四桨默认混控](../../USTROV/ustrov_ws/src/ustrov_control/config/actuator_mixer/ustrov_default.yaml)后四行全零，八桨分配启用时不启动该混控，也不套用包含它的整套四桨入口。
 
 USTROV 的 `ustrov_underlay` 固定 `px4_msgs` 为 `392e831c`。八桨按飞控运行的提交选择独立的 `px4_msgs` 工作区。12 月 17 日的 1.18.0 `935addf1d6` 匹配 `df266a08`。12 月 22 日台架实读 `672f8660e0`，构建时间为 12 月 18 日 17:12:48，与前者的差异见下表。两版 `OffboardControlMode` 和 `ActuatorMotors` 字段相同。切换版本后仍须核对端点、发布者、QoS 和实收内容。旧桥和[单桨测试入口](../src/rov_bringup/launch/motor_probe.launch)默认使用 `vehicle_status_v1`，12 月 17 日板端实收 `vehicle_status_v4`。[单桨测试节点](../src/rov_control_ros/src/motor_probe_node.cpp#L46-L48)已支持下标 0 到 7，运行流程会[请求解锁](../src/rov_control_ros/src/motor_probe_node.cpp#L174)。只读采集和离线回放均不启动它或执行桥。
 
@@ -961,10 +961,10 @@ Pixhawk 负责传感器采集和时间戳、执行器输出、上锁与失效保
 2. **保留稳压供电。** [Holybro 的 6C 专用四针 I²C 口](https://docs.holybro.com/autopilot/pixhawk-6c/pixhawk-6c-ports)依针号为 +5 V、SCL、SDA、GND，信号 3.3 V。已读到的 [V6C000002](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/boards/px4/fmu-v6c/src/board_config.h#L146-L149) 为 Rev 2，板级定义为专用外部 I²C2，机内气压计在 I²C4。厂家接口表脚注另列包装序号末段 `20221100` 及此前批次的四针口接 I²C4。查其他实机时需核版本，不能根据 I²C4 的总线表分类推断专用口。MS5837 驱动使用 `0x76`，12 月 23 日在本艇 I²C2 实读设备号 `5142033`，与此前按位域推算的结果相符。本艇已核针序和稳压后探头供电，无需重插。断开 USB 和其他供电，确认完全断电再接插。
 3. **识别外置实例。** 上锁、断开执行器和动力。确认驱动与型号匹配后，对照接入前后所有 `sensor_baro` 实例。核对 `vehicle_air_data.baro_device_id`，防止水压被[气压源选择逻辑](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/src/modules/sensors/vehicle_air_data/VehicleAirData.cpp#L152-L216)当作空气气压。空气源应保持 `4028193`。若选到了水压，先隔离来源，暂停浸深检查。12 月 18 日构建含 MS5837 驱动，默认启动脚本未启动它。12 月 22 日 17:42 定向启动未建立实例。该警告涵盖初始化期间的通信、PROM 校验等不同失败。12 月 23 日重新上电并刷入带 DDS 转发的固件后，同一启动命令成功。两次之间同时发生了供电和固件变化，首次失败的具体原因仍不明。首次启动外部驱动可能触发[校准参数保存](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/sensors/vehicle_air_data/VehicleAirData.cpp#L177-L202)和气压选源改变，应单列为有状态的台架操作。
 4. **隔离空气气压选源。** 12 月 23 日首次试读前后，校准槽 1 保存外置设备号 `5142033`，优先级 75，高于槽 0 机内源的 50。`vehicle_air_data` 实际选中了外置源，停驱动后才恢复为 `4028193`。停机后外置末帧仍然可读，须同时检查设备号、外置标志、采样时刻和新鲜度。11:15 仅将本艇 `CAL_BARO1_PRIO` 改为 0，外压重开时 `sensors_status_baro` 显示新实例健康、禁用、优先级 0。运行期间 43 帧空气数据均选机内。未模拟机内传感器失效。按设备号查出实际校准槽位，不能拿实例号猜。外置槽位有效优先级为 0 时，[投票器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/sensors/data_validator/DataValidatorGroup.cpp#L179-L218)排除其主用和故障回退资格，仍保留原始发布。小于 50 的正值仍可能被选中。即使为 0，[相对校准](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/sensors/vehicle_air_data/VehicleAirData.cpp#L400-L426)仍可能保存偏移。只读验收应对照原始压力和当时的空气气压源，不能用校正后的空气压力算水深。
-5. **确认 DDS 实例。** 两版默认 DDS 表均无原始压力输出。v1.18 的[生成器](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/src/modules/uxrce_dds_client/generate_dds_topics.py#L136-L152)省略 `instance` 时使用实例 0，[候选版本](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/uxrce_dds_client/generate_dds_topics.py#L140-L156)规则相同。[附加表](../px4/auv2/msg/dds_topics.yaml)显式列出实例 0 和 1，对应 `/fmu/out/sensor_baro0`、`/fmu/out/sensor_baro1`，复查是否存在更多实例。在 Jetson 用候选构建的[原生成器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/uxrce_dds_client/generate_dds_topics.py#L153-L179)做内存测试。原有 32 路生成头与构建产物逐字节一致，增加两路压力后为 34 路。同表列入 `/fmu/out/vehicle_air_data`，便于连续比对 `baro_device_id`。该测试生成 35 路和 36 个轮询槽，按当前枚举算出的 35 个对象号互异。重复写两个实例 0 会报错。省略一路的实例并将另一路写为 0 时，生成器通过，但两路都订阅实例 0，计算出的对象号同为 235。12 月 18 日 17:12 的构建仍为 32 路。新增表依赖 `672f8660e0` 的 `EXTERNAL_MODULES_LOCATION` 合并逻辑，指定 `ROV_Control/px4/auv2` 目录。旧提交不支持这套附加表机制。12 月 22 日 Jetson 在独立副本上完整编译同版 FMUv6C 固件并核对镜像。实得 35 路输出、36 个轮询槽，原 32 路和整张接收表保持一致。Flash 增加 496 字节，余 65,836 字节。启动脚本不变，原有链接及依赖警告仍在。12 月 23 日已安装在受检的 6C，实机 `ver all` 确认 `Dec 22 2026 17:13:13`，与 12 月 18 日同一提交的旧构建分开记录。Jetson 按本艇核准的外置设备号选取，启动顺序改变时重新识别。若来源未知、样本过期或设备号冲突，深度保持无效，不回退到机内气压。若复用传感器桥对照，可单独指定 `sensor_baro_topic`。只读核对不启动包含执行器桥的 `core.launch.py`。
+5. **确认 DDS 实例。** 两版默认 DDS 表均无原始压力输出。v1.18 的[生成器](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/src/modules/uxrce_dds_client/generate_dds_topics.py#L136-L152)省略 `instance` 时使用实例 0，[候选版本](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/uxrce_dds_client/generate_dds_topics.py#L140-L156)规则相同。[附加表](../px4/auv2/msg/dds_topics.yaml)显式列出实例 0 和 1，对应 `/fmu/out/sensor_baro0`、`/fmu/out/sensor_baro1`，复查是否存在更多实例。在 Jetson 用候选构建的[原生成器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/uxrce_dds_client/generate_dds_topics.py#L153-L179)做内存测试。原有 32 路生成头与构建产物逐字节一致，增加两路压力后为 34 路。同表还列入 `/fmu/out/vehicle_air_data`，估计器 12 月 29 日起不再订阅它。该测试生成 35 路和 36 个轮询槽，按当前枚举算出的 35 个对象号互异。重复写两个实例 0 会报错。省略一路的实例并将另一路写为 0 时，生成器通过，但两路都订阅实例 0，计算出的对象号同为 235。12 月 18 日 17:12 的构建仍为 32 路。新增表依赖 `672f8660e0` 的 `EXTERNAL_MODULES_LOCATION` 合并逻辑，指定 `ROV_Control/px4/auv2` 目录。旧提交不支持这套附加表机制。12 月 22 日 Jetson 在独立副本上完整编译同版 FMUv6C 固件并核对镜像。实得 35 路输出、36 个轮询槽，原 32 路和整张接收表保持一致。Flash 增加 496 字节，余 65,836 字节。启动脚本不变，原有链接及依赖警告仍在。12 月 23 日已安装在受检的 6C，实机 `ver all` 确认 `Dec 22 2026 17:13:13`，与 12 月 18 日同一提交的旧构建分开记录。Jetson 按本艇核准的外置设备号选取，启动顺序改变时重新识别。若来源未知、样本过期或设备号冲突，深度保持无效，不回退到机内气压。若复用传感器桥对照，可单独指定 `sensor_baro_topic`。只读核对不启动包含执行器桥的 `core.launch.py`。
 6. **用已知浸深查单位和正负号。** [候选 MS5837 驱动](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/drivers/barometer/ms5837/MS5837.cpp#L292-L346)已按 30BA 型公式将结果乘 10 后以 Pa 发布。Jetson 不再乘 10。只让可浸水的密封探头接触静水，接口与电子设备保持干燥。以敏感面在水面附近的参考压为基准。深度增量为 `Δh = (p − p₀)/(ρg)`，`p` 和 `p₀` 是当前和基准压力（Pa），`ρ` 是水密度（kg/m³），`g` 为重力加速度（m/s²），`Δh` 单位 m、向下为正。取淡水约 1000 kg/m³ 和 9.81 m/s²，下移 10、20 cm 应比基准高约 981、1962 Pa，返回原位查回差。记录探头相对机体原点的偏移，ESKF 中按姿态补偿，A50 离底高度单独处理。
 
-**校准槽和消息实例是两个编号。** 槽位按设备号保存优先级。uORB 实例在发布者启动时分配。本次定制固件的 [SensorBaro 队列长度为 4](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/msg/SensorBaro.msg#L15)，[多实例发布器析构](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/platforms/common/uORB/Publication.cpp#L48-L56)只在队列长度为 1 时自动注销。[分配器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/platforms/common/uORB/uORBDeviceMaster.cpp#L134-L164)会跳过仍有发布标记的实例。12 月 23 日同一次开机内，外置 `5142033` 停止前在实例 1，重开后在实例 2，仍使用校准槽 1。旧实例保留了末帧。固件的[转发表](../px4/auv2/msg/dds_topics.yaml)和 Jetson 的[订阅](../src/rov_auv2_estimation/src/auv_estimation_node.cpp#L59-L64)、[回放](../src/rov_auv2_estimation/src/recording.cpp#L121-L123)、[适配器](../src/rov_auv2_estimation/src/px4_sample_adapter.cpp#L287)目前只支持实例 0、1。单独增加一条固件转发项仍不足以处理反复启停。当前台架做法为每次飞控开机仅成功启动外置一次，联测期间保持运行，重连 Jetson 不重启驱动。核对外置标志、设备号、样本新鲜度和持续更新，避免使用旧实例。
+**校准槽和消息实例是两个编号。** 槽位按设备号保存优先级。uORB 实例在发布者启动时分配。本次定制固件的 [SensorBaro 队列长度为 4](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/msg/SensorBaro.msg#L15)，[多实例发布器析构](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/platforms/common/uORB/Publication.cpp#L48-L56)只在队列长度为 1 时自动注销。[分配器](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/platforms/common/uORB/uORBDeviceMaster.cpp#L134-L164)会跳过仍有发布标记的实例。12 月 23 日同一次开机内，外置 `5142033` 停止前在实例 1，重开后在实例 2，仍使用校准槽 1。旧实例保留了末帧。固件的[转发表](../px4/auv2/msg/dds_topics.yaml)和 Jetson 的[订阅和回放](../src/rov_auv2_estimation/include/rov_auv2_estimation/px4_io.h)目前只支持实例 0、1。单独增加一条固件转发项仍不足以处理反复启停。当前台架做法为每次飞控开机仅成功启动外置一次，联测期间保持运行，重连 Jetson 不重启驱动。核对设备号和采样时刻持续更新，避免使用旧实例。
 
 <a id="auv2-autostart"></a>
 
@@ -986,71 +986,76 @@ Pixhawk 负责传感器采集和时间戳、执行器输出、上锁与失效保
 
 | 入口与实现 | 调用和边界 |
 |---|---|
-| [实时订阅](../src/rov_auv2_estimation/src/auv_estimation_node.cpp) 与 [MCAP 回放](../src/rov_auv2_estimation/src/recording.cpp) | 共用 [px4_io.h](../src/rov_auv2_estimation/include/rov_auv2_estimation/px4_io.h) 的字段映射、[配置](../src/rov_bringup/config/auv2_estimation.yaml)和 [EstimationSession](../src/rov_auv2_estimation/src/session.cpp)。实时时钟取 ROS 接收时间，回放取录包接收时间。状态话题使用编译时 v4 或 v5，压力字段数必须匹配。回放先查 RIHS 摘要。节点定期核对发布者数量、类型和可得的摘要，未公布摘要的 XRCE 端点仍依赖事前版本核对。 |
-| 上锁与时钟 | `onStatus()` 将上锁、解锁和状态未知分开。初次对齐及重对齐需要上锁。对齐后允许持续估计。接收时钟回退、发布者冲突或严重 IMU 断流清空历史，固定参考气压保留。同一段断流只记一次。台架录包仍单独验收全程上锁。 |
-| [Px4SampleAdapter](../src/rov_auv2_estimation/src/px4_sample_adapter.cpp) | `decodeImu()` 检查两种积分窗口、覆盖缺口、削顶与校准变更。将加计比力插值到陀螺积分中点，缺右端点时等待，不外推。校正已由 DDS 完成，直接取整数微秒并先作差。`decodeDvl()` 将锁底速度和 3×3 协方差从传感器坐标转到 FRD。输入 [BottomTrack](../src/rov_auv2_estimation/msg/BottomTrack.msg) 使用采样时刻和 `dvl_sensor` 坐标，A50 原始数据解码及板端对时待实测。 |
-| [AuvEskf](../src/rov_auv2_estimation/src/auv_eskf.cpp) | `align()` 在静止窗口以比力定倾角、陀螺均值定零偏，航向取显式初值。单一静止姿态只校正比力模长误差，不能区分横向加计零偏和倾角。`onImu()` 传播 15 维误差状态。`onDepth()/onDvl()` 按源时刻入队，`advance()` 在观测时刻切开 IMU 积分，同戳先水压、后速度。迟到时从严格早于观测的快照重放后续 IMU 和已收观测。默认历史 300 ms，帧数上限 2048，传感器还各自受新鲜度限制。 |
-| [状态输出](../src/rov_auv2_estimation/msg/AuvEstimate.msg) | 每 20 ms 发布 `state/eskf/estimate`，采用估计时刻和局部 Z 向下坐标系。速度与角速度为机体 FRD 分量，深度、垂向速度向下为正。没有水平锚点和独立航向观测时，XY 与绝对航向均无效。先保留分项有效位，后续再提供完整位姿、FLU 速度和协方差的里程计接口。 |
+| [实时订阅](../src/rov_auv2_estimation/src/auv_estimation_node.cpp) 与 [MCAP 回放](../src/rov_auv2_estimation/src/recording.cpp) | 共用 [px4_io.h](../src/rov_auv2_estimation/include/rov_auv2_estimation/px4_io.h) 的字段映射、[配置](../src/rov_bringup/config/auv2_estimation.yaml)和 `EstimationSession`。节点只订阅飞控状态、IMU 和两路压力，每 20 ms 发布一次。接收时间实时取 ROS 时钟，回放取录包时刻，只用来判断多久没来数据。`px4_msgs` 必须与飞控固件同一版本，回放先核对消息定义摘要，实时靠构建时选对工作区。 |
+| [EstimationSession](../src/rov_auv2_estimation/src/session.cpp) | `onImu()`、`onPressure()`、`onDvl()` 把一帧交给 `AuvEskf`，记下结果和计数。`estimate(now)` 在 0.5 s 没有 IMU 时把有效位都置为假，再来一帧就恢复。`onStatus()` 只记上锁状态供显示，不影响估计。 |
+| [px4_sample_adapter.cpp](../src/rov_auv2_estimation/src/px4_sample_adapter.cpp) | `depthFromPressure()` 按设备号和量程取外置探头的绝压，换成感压面深度。`framesLost()` 用本帧积分时长判断中间有没有丢帧。 |
+| [AuvEskf](../src/rov_auv2_estimation/src/auv_eskf.cpp) | 传播 15 维误差状态。第一帧用重力定横滚、俯仰，航向取配置的初值。`onDepth()`、`onDvl()` 按采样时刻入队，`advance()` 积分到采样时刻再更新，同一时刻先水压后速度。迟到的观测退回更早的快照，重放后面的 IMU 和观测，历史保留 300 ms。每一步见[估计流程](#auv2-depth-tilt)。 |
+| [状态输出](../src/rov_auv2_estimation/msg/AuvEstimate.msg) | 每 20 ms 发布 `state/eskf/estimate`，时刻取最近一帧 IMU，局部坐标系 Z 向下。速度与角速度为机体 FRD 分量，深度、垂向速度向下为正。没有水平定位和航向传感器，XY 与绝对航向的有效位始终为假。后续再提供完整位姿、FLU 速度和协方差的里程计接口。 |
 
-**水压的取舍。** `observeAir()` 检查 `vehicle_air_data.baro_device_id` 是否持续为已确认的机内设备。`decodePressure()` 只取配置的外压设备，新版还核对外置标志。候选驱动发布前已将采样时刻回推 8,860 µs，适配层只检查采样至发布时间差，不再扣除转换时间。空气数据采样时刻为该实例最近一组样本的平均，不要求两路时间戳相同。保留各实例最后一帧的设备、温度、绝压、错误计数变化、源时间、接收时间和判定原因。实例与目标设备冲突、计数器回退、空气源丢失或切换后，撤销对应深度有效性，保留固定基准。飞控空气源数据超过 0.6 s 未更新也要撤销深度，空气压数值不参与换算。
+**水压的取舍。** `depthFromPressure()` 只认 `pressure.water_id` 配置的设备号，再查绝压在 70,000–3,000,000 Pa 内。话题序号、飞控的空气选源和 `CAL_BARO1_PRIO` 都不参与判断，机内气压计只保留原始读数供查看。驱动发布前已将采样时刻回推 8,860 µs，估计器直接按采样时刻插入，不再扣转换时间。错误计数只显示。
 
-**版本差异。** 12 月 18 日归档包使用 `confirmSurface()` 和 20 帧临时水面窗口。12 月 22 日工作树已移除该采集流程、`confirm_surface` 服务和 `--surface-at-us` 参数。`surface_pa` 返回 101300 Pa，旧采样窗口的两个时间字段保留为 0。按 `depth_valid` 判断融合深度是否合法。
+**版本差异。** 12 月 18 日归档包使用 `confirmSurface()` 和 20 帧临时水面窗口，12 月 22 日已删除。12 月 29 日又删除了静止对齐、上锁条件、空气选源检查、单帧近似、降级计时、近静止门限和弱纠偏，旧做法见 Git 提交 `9cad652`。
 
 <a id="auv2-imu-gaps"></a>
 
-**IMU 单帧近似（2026-12-24，对齐后启用，实包验证限上锁低动态）。** 目标是减少孤立缺口引起的数秒失效。以下数值见[默认配置](../src/rov_bringup/config/auv2_estimation.yaml)。
+**丢帧和断流（2026-12-29）。** 丢几帧 IMU 只会让那一小段粗一些，不停估计。
 
-1. `loadConfig()` 读入参考周期 4500 μs，缺该字段或设为 0 则关闭近似。`classifyCoverage()` 要求两路结束时刻和积分中点各自递增，间隔不超过 20 ms。覆盖差为相邻结束时刻之差减本帧积分时长。陀螺和加计的绝对差分别不超过 500、3500 μs 时按实测处理，包括完整的 9 ms 积分。
-2. 单帧候选要求陀螺覆盖差、前后两帧陀螺积分时长都在 4000–5000 μs，加计覆盖差大于 3500 μs 且与陀螺相差不超过 3500 μs。超容差重叠、仅一路缺测和连续多帧缺失都中断。
-3. [会话](../src/rov_auv2_estimation/src/session.cpp)的 `onImu()` 只在已对齐且不在恢复期时接受候选。加计仍等真实右端点。`predictTo()` 用缺口后实测帧均值近似这一步，按源时刻推进，不造帧。`noteShortGap()` 每个原始缺口计一次，迟到压力重放不重复计数。
-4. `imuDegraded()` 用缺口后首帧源时间起算，接纳的源时间走满 2 s 后恢复。对齐前缺帧、恢复期再缺或超限均重置。`observeTime()` 发现 IMU 超过 150 ms 未更新时调用 `interruptImu()`，同一段静默只记一次。上锁状态过期将撤销初始化和弱纠偏许可，已运行的传播继续。
-5. 节点 `publish()` 和回放 `report()` 分列近似、降级与中断。[第 4 步](../README.md#auv2-live)分开验收启动和运行，末帧恢复不抹去运行中失效。订阅端需重编译。
+1. **丢帧。** 两帧间隔超过本帧陀螺积分时长的 1.5 倍，`framesLost()` 就认为中间丢过帧。间隔不超过 0.5 s 时，`advance()` 用缺口两端的平均角速度和平均比力走完这一段，`imu_short_gaps` 加 1，有效位不变。缺口里有水压时照常按采样时刻插入。[OpenVINS](https://github.com/rpng/open_vins/blob/69488123ed9362dd44b6f28e7f4680abbff1442b/ov_msckf/src/state/Propagator.cpp#L269-L393) 也用插值补上缺口。
+2. **断流。** 间隔超过 0.5 s（`timing.imu_gap_us`）时，姿态、深度和速度都标为无效。下一帧 IMU 一到就由 `anchor()` 恢复，横滚、俯仰从这一帧的重力取，航向和两组零偏沿用断流前的值。`imu_interruptions` 加 1。断流期间转过的航向找不回来。
+3. **时间跳变。** 飞控重启或重新对时，时刻前后跳变超过 0.5 s，按断流处理。倒退不到 0.5 s 的旧帧只丢它自己。
+4. **加计撞满量程。** 陀螺照常积分，比力沿用上一帧，这一帧不做重力校正。[PX4](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/ekf2/EKF/covariance.cpp#L136-L138) 也是只降低加计的权重。
 
-另核[时效拒收与时钟偏移](../README.md#auv2-clock-check)。500 µs 限制的是相邻积分的覆盖差，不能处理源时刻超前。
+飞控与 Jetson 的时钟差不参与判断，见[时钟说明](../README.md#auv2-clock-check)。
 
 <a id="auv2-pressure-reference"></a>
 
-**12 月 22 日已实现固定气压。** 首次使用本艇经确认的外置绝压计时，参考 [Blue Robotics MS5837 官方库的 depth()](https://github.com/bluerobotics/BlueRobotics_MS5837_Library/blob/master/src/MS5837.cpp#L207-L213)，用固定参考气压 101300 Pa。每个有效样本由 `depthAtSample()` 计算感压面深度 `h = (p − p_ref)/(ρg)`。其中 `p` 是外置绝压，`p_ref` 是有效参考气压，单位均为 Pa。淡水沿用项目的密度 `ρ = 1000 kg/m³`、重力加速度 `g = 9.81 m/s²`，`h` 以 m 计、向下为正。保留带符号读数。气压相差 100 Pa 会产生约 1.02 cm 的偏移。首次接入的浸深验收看压差，不凭空气中的深度是否显示零判断。外压未选源时保持 `water_id=0`。适配器检查绝压在 70,000–3,000,000 Pa 内，防止把数量级明显错误的数据送入滤波。A50 离底高度和内置气压不作深度输入。
+**12 月 22 日已实现固定气压。** 首次使用本艇经确认的外置绝压计时，参考 [Blue Robotics MS5837 官方库的 depth()](https://github.com/bluerobotics/BlueRobotics_MS5837_Library/blob/master/src/MS5837.cpp#L207-L213)，用固定参考气压 101300 Pa。每个有效样本由 `depthFromPressure()` 计算感压面深度 `h = (p − p_ref)/(ρg)`。其中 `p` 是外置绝压，`p_ref` 是有效参考气压，单位均为 Pa。淡水沿用项目的密度 `ρ = 1000 kg/m³`、重力加速度 `g = 9.81 m/s²`，`h` 以 m 计、向下为正。保留带符号读数。气压相差 100 Pa 会产生约 1.02 cm 的偏移。首次接入的浸深验收看压差，不凭空气中的深度是否显示零判断。不用水压时写 `water_id: 0`。绝压须在 70,000–3,000,000 Pa 内，挡住倍率读错的值。A50 离底高度和内置气压不作深度输入。
 
-**地面站待加「压力标定」。** 只有操作者确认探头在水面气压环境中，在地面站对所选艇显式发出新指令，Jetson 才开始一次标定。启动、重连、重对齐、压力恢复和 IMU 中断都不触发。建议沿用上锁台架条件。地面站显示参考气压及来源、探头标识、样本进度、标定时间和成功或失败原因。收到指令只表示开始，保存成功才回报完成。
+**地面站待加「压力标定」。** 只有操作者确认探头在水面气压环境中，在地面站对所选艇显式发出新指令，Jetson 才开始一次标定。启动、重连、压力恢复和 IMU 断流都不触发。建议沿用上锁台架条件。地面站显示参考气压及来源、探头标识、样本进度、标定时间和成功或失败原因。收到指令只表示开始，保存成功才回报完成。
 
 **12 月 23 日离线检查。** 在空气中，首个具备上锁与机内选源信息的 10 帧窗口到达跨度 0.458 s，极差 160 Pa。按同一起点再分 62 个互不重叠的整组（含首组），极差最小 90 Pa，中位数 190 Pa，最大 340 Pa，无一满足原定 80 Pa。2 s 内采 10 帧在本包可行，80 Pa 极差条件需在静置复测后重审。以下仍为拟议规则，本次没有执行标定或修改阈值。
 
 1. 从 Jetson 接受指令开始，2 s 内收到同一外置源的 10 个连续新样本。按采样时间排除旧帧与重复帧，各帧为 70–120 kPa，极差不超过 80 Pa。换源、错误计数异常、通信中断、超时或不稳均终止本次，须再发新指令。不能滑动寻找下一组稳定数据。
-2. 先测外置源真实采样间隔，再定标定专用的断流阈值。12 月 18 日旧版 `max_age_us = 150000` 同时限制采样间隔，若为 5 Hz，正常间隔 200 ms 就会失败。10 帧在 5 Hz 下首尾相距 1.8 s，还要计入等待首帧和传输耗时。当前版只核验到达时的样本年龄。外压实际频率尚未测量，未来标定窗口须独立于控制时效。
+2. 外置源实测约 20 Hz，10 帧约 0.5 s。标定窗口的断流阈值单独定，不用估计器的 1 s 深度超时。
 3. 合格后取 10 帧均值，建议按艇和探头记录在 Jetson，原子保存成功后替换当前 `p_ref`，直至下一次显式标定成功。掉电、重启、断连、失败和取消都保留原基准。首次未标定才用 101300 Pa，已保存记录损坏应告警。测量失效时撤销当前深度有效位，保留基准。设备号不一定能区分同口同型号替换件，换件需确认身份。重复指令不重复采集。
-4. 单独验证水下重启。当前 ESKF 静止对齐将位置初始化为零，在较深处首次压力创新可能超门限。建议以可信压力和当前姿态补偿探头杆臂后初始化垂向位置，并防止同一帧重复融合。用水面、已知非零深度、断流恢复与失败标定回放检查。不可通过关闭异常值检查解决。解锁后连续估计已做软件测试。动态重启和自动定深另行设计与验收。
+4. 水下重启已处理。滤波器从 0 m 起步，5 m 以内第一帧水压就被接受。更深时前几帧会被门限拒绝，连续 10 帧后改以探头为准，约 0.5 s 给出深度。以上为 MEE 合成检查。标定仍要用水面、已知非零深度、断流恢复和失败标定各查一次。
 
-**数学副本和 DVL。** `vendor/ug_estimation` 来自滑翔机 `464fc3fa1682ed2a43462c7204177346b509cbb6` 的 `software/Glider-App/estimation/ug_estimation`，仅取核心头与 `eskf.cpp`。主仓固定副本以解除跨仓构建依赖。副本调整 `updateDvl` 声明、移出空实现，并加 `prepareDepthRecovery()` 按外压源时长启用核心既有恢复逻辑。本批给 AUV2 副本的 `updateDepth()` 增加仅垂向更新选项，使用修正后的增益计算状态与 Joseph 协方差。合并上游时复核上述差异。[新增观测](../src/rov_auv2_estimation/src/dvl_update.cpp)以机体系原点速度加角速度叉乘杆臂预测测点速度，在右乘姿态误差下同时保留姿态和陀螺零偏偏导。用新息检验和 Joseph 形式更新协方差。失锁清除速度有效位，同戳冲突优先失锁。默认连续三帧锁底且通过更新后才恢复。测试覆盖纯转动、15 列雅可比差分、延迟重放和失锁恢复。未接入磁航向或水面 GPS，不能从纯惯性位置积分推断定位就绪。
+**数学副本和 DVL。** `vendor/ug_estimation` 来自滑翔机 `464fc3fa1682ed2a43462c7204177346b509cbb6` 的 `software/Glider-App/estimation/ug_estimation`，仅取核心头与 `eskf.cpp`。主仓固定副本以解除跨仓构建依赖。副本调整 `updateDvl` 声明、移出空实现，加了 `reanchor()`，用来换上外层算好的状态和协方差。`updateDepth()` 多一个仅垂向更新的选项，用修正后的增益计算状态与 Joseph 协方差。连续拒收后改以探头为准，用的是核心原有的 `depth_reset_streak`。合并上游时复核上述差异。[新增观测](../src/rov_auv2_estimation/src/dvl_update.cpp)以机体系原点速度加角速度叉乘杆臂预测测点速度，在右乘姿态误差下同时保留姿态和陀螺零偏偏导。用新息检验和 Joseph 形式更新协方差。失锁或被拒收只丢那一帧，0.5 s 没有可用的才算断。再锁底时，第一帧直接取测量速度。测试覆盖纯转动、15 列雅可比差分、延迟重放和失锁恢复。未接入磁航向或水面 GPS，不能从纯惯性位置积分推断定位就绪。
 
-**后续控制接口。** 当前 [StateAdapter::convert()](../src/rov_control_ros/src/state_adapter.cpp#L33-L44) 要求位置和速度均有限。八桨 PID 应按实际控制的轴读取带有效位的同步状态，所需量失效、重置或模式退出时撤销相应控制并重置积分。水平位置无效时不补零。
+**后续控制接口。** 当前 [StateAdapter::convert()](../src/rov_control_ros/src/state_adapter.cpp#L33-L44) 要求位置和速度均有限。八桨 PID 应按实际控制的轴读取带有效位的同步状态，所需量失效、`depth_reset_count` 增加或模式退出时撤销相应控制并重置积分。水平位置无效时不补零。
 
-**跨机合成样本。** MEE 按 `672f8660e0` 的生成头 `uORB/ucdr/sensor_baro.h` 构造 8 条字节串，Jetson 只收到字节串。七字段均读回，重编码差异只出现在对齐填充。最后一条将源采样时刻设为 0，发布时刻设为 127 s。序列化规则给两者加相同的同步偏移后，采样戳虽非零，仍比发布戳早 127 s。因此 `decodePressure()` 须同时核查采样至发布间隔、已对时的样本年龄和时间顺序。时间基准未确定时不以接收时间替代采样时间。这次跨机验证限于消息布局和压差算术。后续 MEE 已另外在完整适配链中覆盖该时差反例。
+**跨机合成样本。** MEE 按 `672f8660e0` 的生成头 `uORB/ucdr/sensor_baro.h` 构造 8 条字节串，Jetson 只收到字节串。七字段均读回，重编码差异只出现在对齐填充。最后一条将源采样时刻设为 0，发布时刻设为 127 s。序列化规则给两者加相同的同步偏移后，采样戳虽非零，仍比发布戳早 127 s。这样的样本由 `AuvEskf::tooFar()` 挡住，早于保存的历史，或比最新 IMU 晚 300 ms 以上的都丢弃。
 
-USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍可复用其传感器桥做观测对照。当前桥的 `Px4StampToRos()` 用首条非零输入的“本机收到时刻 − 输入戳”估计偏移；`OnSensorCombined()` 对角速度和加速度写同一戳。首帧在途时间会混入偏移，桥后 stamp 与到达时刻的差值只能反映部分变化。新艇直接订阅同一个 Agent 提供的原始 `px4_msgs`，保留加计相对陀螺的时差。12 月 17 日的 PX4 v1.18.0 实包已应用 DDS 同步偏移，避免二次对时。滑翔机核心的 `predictImu(t, gyro, accel)` 只收一个时刻，当前先按各自积分中点对齐，再用录包核对采样覆盖。DVL 若提供以太网和测量时刻，则优先接 Jetson，并单独对齐其时钟。延迟统计采用同一时间基准，Jetson 内各处理步骤用单调钟计时。[上游桥](../../USTROV/ustrov_ws/src/ustrov_core/src/px4_sensor_bridge.cpp) · [板端 DDS 时间戳转换](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/Tools/msg/templates/ucdr/msg.h.em#L138-L144)
+USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍可复用其传感器桥做观测对照。当前桥的 `Px4StampToRos()` 用首条非零输入的“本机收到时刻 − 输入戳”估计偏移；`OnSensorCombined()` 对角速度和加速度写同一戳。首帧在途时间会混入偏移，桥后 stamp 与到达时刻的差值只能反映部分变化。新艇直接订阅同一个 Agent 提供的原始 `px4_msgs`。12 月 17 日的 PX4 v1.18.0 实包已应用 DDS 同步偏移，避免二次对时。滑翔机核心的 `predictImu(t, gyro, accel)` 只收一个时刻，现在取陀螺积分的结束时刻，忽略加计与它的时差。DVL 若提供以太网和测量时刻，则优先接 Jetson，并单独对齐其时钟。延迟统计采用同一时间基准，Jetson 内各处理步骤用单调钟计时。[上游桥](../../USTROV/ustrov_ws/src/ustrov_core/src/px4_sensor_bridge.cpp) · [板端 DDS 时间戳转换](https://github.com/PX4/PX4-Autopilot/blob/935addf1d6bec6e955b155494a52e7eb4b750eb3/Tools/msg/templates/ucdr/msg.h.em#L138-L144)
 
 后续只读录两组（空闲、与首版 PID 同等计算负载），记录源采样、Jetson 回调、最后传播到的 IMU 时刻、状态发布及控制消费。分别算到达延迟、控制读到的状态年龄、各观测年龄、最大 IMU 缺口与 P50/P95/P99；用同一份数据比较按时间到达和按源时刻更新时的速度、航向及位置误差。现有 Hippo 仿真状态年龄上限 20 ms、到执行时刻的预测上限 120 ms、控制周期 100 ms；仅作初始参照。固定延时可按采样时刻处理，观测迟到、长尾丢帧和未观测区间仍需在控制预算内验证。
 
 <a id="auv2-depth-tilt"></a>
 
-#### 上锁对齐、持续估计、深度恢复和倾角校正（2026-12-24）
+#### 从第一帧 IMU 到姿态和深度（2026-12-29）
 
-**什么时候可以动。** [EstimationSession](../src/rov_auv2_estimation/src/session.cpp) 第一次对齐要求新鲜上锁状态及至少 5 s、300 个合格的静稳样本。之后解锁或状态过期不会清空估计。迟到的解锁报告若落在初始化时间段内，则该段零偏不可信，必须重新对齐。源冲突、真实时钟回退或超出 IMU 恢复范围仍清空估计，解锁期间不自动学习新的零偏。录包检查将上锁要求和估计连续性分别报告为 `lock_lost` 和 `continuity_lost`。
+**目标。** 艇被搬动、磕碰、丢几帧数据时，姿态和深度都不停。各步的数值在[配置文件](../src/rov_bringup/config/auv2_estimation.yaml)里，每项旁边写了含义。以下函数都在 [auv_eskf.cpp](../src/rov_auv2_estimation/src/auv_eskf.cpp)。
 
-**深度恢复。** 实时节点和 MCAP 回放共用以下路径。没有新外压时不能靠定时器自动恢复。
+1. **启动。** `start()` 用第一帧 IMU 建立滤波器，`anchor()` 由比力 `f` 定倾角。静止时 `f` 与重力反向，所以俯仰为 `atan2(f_x, √(f_y² + f_z²))`，横滚为 `atan2(−f_y, −f_z)`，下标是机体系的前、右、下。航向取配置的初值 0。姿态的初始标准差约 11°，启动时正在晃也能慢慢收敛。
+2. **积分。** 每帧 IMU 调一次 `advance()`。丢帧、断流和撞满量程见[上文](#auv2-imu-gaps)。
+3. **重力校正。** `updateTilt()` 每 50 ms 一次，一直开着，不设拒收门限。观测方差为 `0.25 + 64·|a − b_a − g_b|²`，单位 m²/s⁴。`a` 是测得的比力，`b_a` 是加计零偏，`g_b` 是按当前姿态算出的静止比力。两者差得越多，越像是艇在加速，这次的权重就越低，但不会到零，所以倾角偏了总能拉回来。
+4. **没有传感器管的量不让它发散。** `boundUnobserved()` 在重力校正之前做两件事。航向误差的协方差去掉，因为局部坐标的 X 轴就是我们自己定的。没有对底速度时水平位置清零，水平速度用标准差 5.7 m/s 的“约为 0”弱约束。
+5. **深度。** `applyDepth()` 在探头的采样时刻更新，按当时的姿态扣掉探头杆臂。没有对底速度时只改深度和垂向速度，避免把俯仰带偏。与预测差 5 倍标准差以上的帧不采用，连续 10 帧都这样就改以探头为准，垂向速度归零，`depth_reset_count` 加 1。1 s 没用上水压，深度才标为无效。
+6. **对底速度。** `applyDvl()` 拒收只丢那一帧。断了 0.5 s 以上再锁底时，`restartSpeed()` 先放开水平速度的方差并断开它与姿态的相关，第一帧就取测量值，姿态不跳。
+7. **零偏。** `learnBias()` 在第一次连续静止 5 s 后取陀螺均值，均值超过 0.01 rad/s 当作在慢转，不学。飞控重新校准后，`forgetBias()` 只把那一个传感器的零偏归零。
 
-1. `onPressure()` 先核对外压设备、实例、空气源、新鲜度、量纲和错误计数。通过后用固定参考气压换算探头深度，把最近一次外压故障边界带入 `DepthSample`。机内气压不参与水深换算。
-2. [AuvEskf::applyDepth()](../src/rov_auv2_estimation/src/auv_eskf.cpp) 在探头采样时刻调用 `updateDepth()`。从本段首次被新息门限拒绝的样本开始计时。正常接受、外压或选源故障、相邻采样间隔超过 `pressure.timeout_us`（250 ms），或相邻压力读数互相矛盾，都会打断连续拒收。重复帧不推进时钟。两次感压面深度允许的差值为 `pressure.recovery_margin_m`（固定余量 0.15 m）加上 `pressure.recovery_speed_m_s`（速度上限 3 m/s）乘本次源时间间隔（秒）。按 20 Hz 和 10 Hz 采样时，允许差分别为 0.30 m 和 0.45 m。两个值都是台架初值，只影响恢复计时。
-3. 拒收满 `pressure.recovery_us`（默认 1 s，0 关闭），且本帧仍被新息门限拒绝时，沿用数学核心的恢复公式。20 Hz 等间隔下要到第 21 个拒收样本。按当时姿态扣除探头杆臂，重设垂向位置，垂向速度置零，解除这两维的交叉协方差并恢复初始方差。保留姿态、偏置和固定的 101300 Pa。正常观测恰在门限时到达则优先正常融合。
-4. 恢复帧增加 `depth_rejected` 和 `depth_reset_count`，不增加整机 `reset_count`。须再有合格样本正常融合才恢复 `depth_valid`。连续性验收仍记这段失效。持续偏离真值但通过设备和量程检查的压力也可能被采用，恢复计数不表示传感器已校准。正常更新仍走原有新息门限。长时间拒收后，预测方差增大，错读也可能通过正常更新。定深控制接入前，须核验压力质量，并在深度重置时暂停定深、保留告警、明确积分状态如何处理。
+**迟到的观测。** 水压比 IMU 晚到几毫秒到几十毫秒。`onDepth()`、`onDvl()` 先存进 `measurements_`。采样时刻早于最新 IMU 时，`replayFrom()` 退回那一刻之前的快照，用保存的 IMU 重新走到现在，各项计时一起回到当时。采样时刻更晚时，等下一帧 IMU 经过它。
 
-**无有效 DVL 时的水压修正。** 观测时刻尚未锁底、对底速度已超时或同刻报告失锁时，只保留卡尔曼增益中向下位置与速度两行。状态和 Joseph 协方差更新使用同一份增益。完整的杆臂预测、创新门限和拒收恢复保留，避免水压变化把俯仰拉偏。有新鲜且已经融合的对底速度时保留原全量更新。此改动仅在控制仓的数学副本中。迟到压力按历史速度的有效性处理。
+**对照的开源做法（读到对应源码行）。**
 
-**倾角校正。** [updateTilt()](../src/rov_auv2_estimation/src/auv_eskf.cpp) 先扣加计零偏，再比较测得比力与陀螺预测的向上方向。普通校正要求角速率低于 0.05 rad/s、模长与重力之差小于 0.50 m/s²、同向且垂直于预测方向的分量小于 0.30 m/s²。持续 200 ms 后最多按 20 Hz 校正。比力模长接近重力仍可能在前进加速。方向不符累计连续 3 s 时标记 `tilt_degraded`，保持 IMU 传播。
+| 做法 | 依据 |
+|---|---|
+| 没有定位时弱约束速度，航向误差不累积 | PX4 的 [fake_pos_control.cpp](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/ekf2/EKF/aid_sources/fake_pos_control.cpp#L48-L64)，ArduPilot 的 [AP_NavEKF3_MagFusion.cpp](https://github.com/ArduPilot/ardupilot/blob/c48f309951ac40de8e596585094d78eda64bd524/libraries/AP_NavEKF3/AP_NavEKF3_MagFusion.cpp#L391-L393) |
+| 重新校准只归零那一个传感器的零偏 | PX4 的 [EKF2.cpp](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/ekf2/EKF2.cpp#L767-L787) |
+| 深度门限取 5 倍标准差，`nis_gate: 25` | PX4 的 [params_barometer.yaml](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/ekf2/params_barometer.yaml#L23-L31)，ArduPilot 的 [AP_NavEKF3.cpp](https://github.com/ArduPilot/ardupilot/blob/c48f309951ac40de8e596585094d78eda64bd524/libraries/AP_NavEKF3/AP_NavEKF3.cpp#L36) |
+| 只在静止时学陀螺零偏 | PX4 的 [ZeroGyroUpdate.cpp](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/ekf2/EKF/aid_sources/ZeroGyroUpdate.cpp#L53) |
 
-**弱纠偏。** 只有当前连续上锁、三轴读数稳定达 3 s、扣除零偏后的角速率和比力模长满足更严的静止检查、横向分量小于 0.60 m/s² 且无短缺口降级时，才用四倍观测方差尝试纠偏。仍检查创新门限。记录 `tilt_weak_updates`，回到普通范围且成功一次常规校正后才清除降级。解锁、状态未知或明显运动中断弱纠偏计时。每个 IMU 历史步保存当时的上锁段起点，避免迟到压力重放时误用后来的上锁状态。静止判断仍是假设，拖动艇体或缆绳持续拉力可能造成误判。
-
-**配置和重放。** [YAML](../src/rov_bringup/config/auv2_estimation.yaml) 默认开启两项。旧文件缺少 `pressure.recovery_us` 或 `tilt` 时各自关闭。已配置恢复时，缺少相邻读数检查参数则沿用上述试验初值。压力拒收起点、上一帧压力的时刻与深度、近静止起点和上次倾角更新时刻随滤波状态一起保存。迟到观测从历史快照重算，不能按接收次数重复计数。解锁或未知状态迟到时，`revokeDisarmedFrom()` 按源时刻撤回缓存内相应的上锁许可，`replayFrom()` 重放 IMU 和后续观测。默认只可回查 300 ms，不能撤回已经发出的旧报告。乱序旧外压计作拒收，不覆盖最近读数及其时间和错误计数。见 [§18.4 的试验和使用条件](../README.md#auv2-live)。
+**管不到的。** 断流超过 0.5 s 期间转过的航向，以及没有航向传感器带来的慢漂。单探头持续读错但数值稳定时，估计会跟着它走，`depth_reset_count` 会增加。结果和旧版对照见 [README §18.4](../README.md#auv2-estimate-29)。
 
 <a id="auv2-urgc-plan"></a>
 
@@ -1062,16 +1067,16 @@ USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍
 |---|---|---|
 | TCP 8810 | 只读遥测。仅允许指定对端和一个连接，收到客户端数据就断开 | [bridge_node.cpp](../src/rov_auv2_gateway/src/bridge_node.cpp) |
 | TCP 17882 | 双杆与扳机和八路意图。只允许回显，支持模拟和真实手柄 | [manual.cpp](../src/rov_auv2_manual/src/manual.cpp) |
-| TCP 17883 | 独立的空跑或执行进程，普通 TCP。只接受 `peer` 指定的笔记本地址，艇号、启动标识和模式一致才能接管 | [operator_server.cpp](../src/rov_auv2_output/src/operator_server.cpp) |
+| TCP 17883 | 动力，待命时不给飞控发指令。三路都由 `auv2_gateway.launch` 启动。普通 TCP，只接受 `peer` 指定的笔记本地址，艇号、启动标识和模式一致才能接管 | [operator_server.cpp](../src/rov_auv2_output/src/operator_server.cpp) |
 
-**艇况和设备身份。** [Summary](../src/rov_auv2_gateway/src/telemetry.cpp) 的 `onEstimate()` 订阅 `/auv2/state/eskf/estimate`。`updateSample()` 按源时刻判定年龄，相同采样时间不续期。失效立即撤值。发布者冲突或时钟回退清全组。仅估计器重置时清姿态、深度和压力，保留仍然新鲜的锁态和计数。深度单独恢复时只撤深度。`buildTelemetry()` 与 `publishFrame()` 每 50 ms 发一行 UTF-8 JSON。半帧必须发完或断开，不把后续帧拼进半帧。拥塞超过 150 ms 时断开。
+**艇况和设备身份。** [Summary](../src/rov_auv2_gateway/src/telemetry.cpp) 的 `onEstimate()` 只存下最近一份 `/auv2/state/eskf/estimate`。`publishFrame()` 每 50 ms 调一次 `buildTelemetry()`，发出一行 UTF-8 JSON。能不能用由估计器判断，网关只换成地面站的字段。报告停了 250 ms，四组一起标为 `stale`，再来一份就恢复。半帧必须发完或断开，不把后续帧拼进半帧。拥塞超过 150 ms 时断开。
 
 帧头为 `v=1`、`vehicle_type=auv2`、`vehicle_id`、Linux `boot_id`、递增的 `seq`、`origin` 和能力清单。每一组带 `sample_us`、`age_ms`、`ttl_ms=250`、`valid`、`reason` 和 `data`。用各自主机的单调时钟累计本地等待时间，不直接相减两台机器的墙钟。
 
-- `auv_estimator` 用发布时刻 `report_us`，独立报告状态是否新鲜。未收到可信飞控状态时 `disarmed=null`。列出 IMU 中断、降级、倾角冲突和重置计数。
-- `auv_attitude` 用 IMU 源时刻。四元数按 FRD 转成角度。横滚、俯仰可以独立显示。没有绝对航向时 `yaw_deg=null`。
-- `auv_depth` 为向下为正的估计深度和垂速，使用最近一次接受的外压时刻。没有可信水平位置时不画轨迹。
-- `auv_pressure` 只取符合设备号和选源检查的外压，单列原始 Pa、固定参考 Pa 和错误计数。内置空气源不能充当外压。
+- `auv_estimator` 的时刻是报告时刻 `report_us`。没有新鲜的飞控状态时 `disarmed=null`。列出丢帧、断流、重置和深度改以探头为准的次数，以及最近一次 IMU 异常。
+- `auv_attitude` 用最近一帧 IMU 的时刻。四元数按 FRD 转成角度。横滚、俯仰可以独立显示。没有绝对航向时 `yaw_deg=null`。
+- `auv_depth` 为向下为正的估计深度和垂速，时刻同姿态。没有可信水平位置时不画轨迹。
+- `auv_pressure` 按设备号找外置探头，时刻是它的采样时刻，列出原始 Pa、固定参考 Pa、温度和错误计数。
 
 **站端怎样接收。** 同级的 `Underwater-Glider/station` 中，`groundstation/app.py` 在启动时选择一个艇型。AUV2 模式隔离 H7 订阅和控制服务。`auv2_link.py` 核对身份、启动标识、来源、序号和样本结构，调用 `StateStore.publish_auv2()` 一次替换四组样本。每次连接分配新的设备会话号。遥测和普通手柄回显可以自动重连。动力会话结束后必须人工重开。旧回显不能挂到新会话。
 
@@ -1088,10 +1093,10 @@ USTROV 是固定的外部子模块，原 Hippo 的 `sensors_readonly.launch` 仍
 - 开机只等待。接管后，确认新鲜上锁、无保护、双肩与扳机松开且双杆回中，才以 20 ms 周期预送 `direct_actuator` 心跳和八路零量。计时取 Jetson 单调时钟。每帧都要保持双肩同时按住、杆量回中且扳机为零，满 2 s 且已预送至少 1.1 s，才可请求切换 Offboard。已在该模式时可直接请求解锁。
 - `queue()` 排队，`tick()` 取出，`sendRequest()` 通过 `vehicle_command_v1` 发送。`onAck()` 匹配 `vehicle_command_ack_v2` 的命令号、系统、组件和时间，`onStatus()` 读取 `vehicle_status_v5`。切模式与解锁各限一次普通请求。`confirm()` 需在 2 s 内收到接受回执及命令后的对应状态，次序不限。拒绝或超时即终止。
 - 解锁确认后，先松开双肩，双杆回中，扳机归零。之后正常操纵无需按住 LB。按肩键会撤销非零量，必须再次松开并回中。混控按水平组、垂直组分别等比限幅。[MEE 执行参数表](../src/rov_bringup/config/auv2_output.yaml)随 Git 同步。`toMotors()` 按物理桨序把八路归一化请求分别乘 `sign` 和当前限幅，写入 `motor` 指定的八个槽位。限幅由八桨共用，接管时取参数表的 `limit_percent`。`OutputGate::update()` 只在本次连接已解锁时采用新值，下一拍（20 ms）起生效，上锁后保留，断开后恢复默认。T2、T4、T6、T7 在这里单次取反，页面回显仍按 CAD 正推力显示。双向掩码为 255，余下槽位填 NaN。
-- X 优先清零并请求普通上锁，保留连接和已有心跳。收到 `TAKE/3` 接管以后，若由别处解锁，X、网页退出以及手柄丢失、断网或输入超时均请求普通上锁，不继承出力权限。即便首条 `POLL/3` 没有收到应答也适用。预送时若发现未由本轮申请的解锁，结束会话并请求上锁。网页退出先等上锁，再发 `stop` 断开。待命和回显不干预飞控。飞控自行上锁时结束操纵，禁止自动解锁。
-- 上锁请求每隔 500 ms 最多重发一次，总窗口 2 s。上锁接受回执与新上锁状态齐全即可确认。回执缺失或拒绝后，只有收到源时刻至少晚于首次上锁请求 500 ms 的新鲜上锁状态才可恢复。重发不刷新首次请求时刻。未确认上锁或未收到退出回执，网页保留告警。普通上锁可能被飞控拒绝，没有强制请求。
-- 手柄丢失、输入或输出停顿达到 150 ms、飞控状态超时、模式或解锁周期变化、重名发布者及读端失配均撤销权限。中立尾帧和普通上锁分开判断。已提交 ARM 后即使退出 Offboard 也尝试上锁，只有仍控制输出时才补发中立。程序强杀、失电和串口断链依靠飞控自身保护。每次重连须经网页确认以及新的上锁和回中检查，才能重新预送。串口 Agent 换源会终止原操纵并清空旧报告。默认状态时限为 750 ms，未来时间上限仍为 2 ms，需在艇上核对时间偏差。
-- [上电待命](../README.md#auv2-jetson-services)区分估计、回显、执行三个服务。启动脚本在有线地址就绪且非回环 IPv4 地址集稳定约 10 秒后放行。估计器单独异常会重启，串口仍由同一 Agent 持有。停止执行服务时留出约两秒处理普通上锁，通过 `PartOf=` 与 `After=` 安排它在估计服务停止或重启时先于串口退出。
+- X 优先清零并请求强制上锁，保留连接和已有心跳。收到 `TAKE/3` 接管以后，若由别处解锁，X、网页退出以及手柄丢失、断网或输入超时均请求上锁，不继承出力权限。即便首条 `POLL/3` 没有收到应答也适用。预送时若发现未由本轮申请的解锁，结束会话并请求上锁。网页退出先等上锁，再发 `stop` 断开。待命和回显不干预飞控。飞控自行上锁时结束操纵，禁止自动解锁。
+- 上锁请求每隔 500 ms 最多重发一次，总窗口 2 s。上锁接受回执与新上锁状态齐全即可确认。回执缺失或拒绝后，只有收到源时刻至少晚于首次上锁请求 500 ms 的新鲜上锁状态才可恢复。重发不刷新首次请求时刻。未确认上锁或未收到退出回执，网页保留告警。上锁命令的 `param2` 填 21196，飞控立即执行。普通上锁不能用，PX4 在直接控桨时从不判定着陆，[会拒绝它](https://github.com/PX4/PX4-Autopilot/blob/672f8660e0b4347742504f8e51deb3cecec1f567/src/modules/commander/Commander.cpp#L776-L802)。
+- 手柄丢失、输入或输出停顿达到 150 ms、飞控状态超时、模式或解锁周期变化、重名发布者及读端失配均撤销权限。中立尾帧和上锁分开判断。已提交 ARM 后即使退出 Offboard 也尝试上锁，只有仍控制输出时才补发中立。程序强杀、失电和串口断链依靠飞控自身保护。每次重连须经网页确认以及新的上锁和回中检查，才能重新预送。串口 Agent 换源会终止原操纵并清空旧报告。状态时限取参数表的 1500 ms，飞控时间最多可以比 Jetson 快 50 ms。
+- [上电待命](../README.md#auv2-jetson-services)分估计和 gateway 两个服务，动力在 gateway 里。启动脚本在有线地址就绪且非回环 IPv4 地址集稳定约 10 秒后放行。估计器或动力程序单独异常时只重启它自己，串口仍由同一 Agent 持有。停止 gateway 时最多留约两秒确认上锁，通过 `PartOf=` 与 `After=` 安排它在估计服务停止或重启时先于串口退出。
 
 <a id="auv2-px4-readback"></a>
 

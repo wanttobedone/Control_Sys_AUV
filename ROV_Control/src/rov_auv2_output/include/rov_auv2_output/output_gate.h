@@ -40,7 +40,7 @@ enum class Request
 struct Decision
 {
   Request request = Request::None;
-  bool retry = false; // 只重发普通上锁。首次发送时刻仍是本次回执的下界。
+  bool retry = false; // 只重发上锁。首次发送时刻仍是本次回执的下界。
   bool heartbeat = false;
   bool motors = false; // 是否有权发布电机帧。即使有权也必须先经过回中授权。
   bool enabled = false;
@@ -122,7 +122,7 @@ private:
   bool released_ = false; // 解锁后至少一次双肩松开、摇杆回中、两扳机归零
   bool can_hold_ = false;
   bool arm_sent_ = false;
-  bool lock_sequence_ = false; // 连续的 X 或网页退出只发起一轮普通上锁确认。
+  bool lock_sequence_ = false; // 连续的 X 或网页退出只发起一轮上锁确认。
   bool accepted_ = false;
   TimeMs both_at_ = -1;
   TimeMs sent_at_ = -1;

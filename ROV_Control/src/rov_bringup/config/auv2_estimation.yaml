@@ -1,75 +1,65 @@
-# 台架起点。以下噪声、限值及安装偏移是离线初值，未做八桨实艇辨识。
-# 上锁静止完成初始对齐后，解锁仍持续估计。始终只读，不输出控制命令。
-# 配置在启动时读取，修改后需重启节点。
-frame: FRD
-clock: synchronized_us
+# 八桨艇状态估计参数，启动时读取，改完重启估计器生效。
+# 时间单位微秒，坐标系 FRD（前、右、下）。噪声、门限和安装位置都是离线初值，还没有按实艇辨识。
 gravity_m_s2: 9.81
 timing:
-  status_timeout_us: 1500000
-  max_age_us: 150000
-  max_clock_lead_us: 2000
-  max_imu_interval_us: 20000
-  # 容纳 DDS 同步时钟的亚毫秒变化。完整的长积分按其实际覆盖时间通过。
-  gyro_coverage_tolerance_us: 500
-  accel_coverage_tolerance_us: 3500
-  # 仅供已对齐后的低动态台架测试。设周期为 0 时，任何越限都重新对齐。
-  imu_short_gap_period_us: 4500
-  # 单帧近似后标记降级。两秒内再遇缺口则重置，不连续近似。
-  imu_gap_recovery_us: 2000000
+  # 两帧 IMU 相隔不超过它就接着积分。超过才算断流，姿态暂时不可用，来了新数据马上恢复。
+  imu_gap_us: 500000
+  # 迟到的水压、DVL 最多往回重算这么久。
   history_us: 300000
-alignment:
-  samples: 300
-  min_duration_us: 5000000
-  gyro_limit_rad_s: 0.03
-  accel_tolerance_m_s2: 0.4
-  max_scatter_m_s2: 0.12
-  relative_yaw_rad: 0.0
-  # 每组三轴的初始方差。顺序为位置、速度、右姿态误差、陀螺零偏、加计零偏。
-  variances: [1.0, 0.25, 0.01, 0.0001, 0.04]
-tilt:
-  # 运行中用重力方向校正倾角。静止时长和观测间隔为本艇试验初值。
-  enabled: true
-  still_us: 200000
-  interval_us: 50000
-  gyro_limit_rad_s: 0.05
-  accel_tolerance_m_s2: 0.50
-  # 比力模长接近 g 时仍可能正在平移。此处比较扣除零偏后的横向分量。
-  transverse_limit_m_s2: 0.30
-  # 持续冲突告警。仅持续上锁且读数稳定达到这个时长后，尝试低权重倾角修正。
-  conflict_us: 3000000
-  variance_m2_s4: 0.25
-  nis_gate: 11.345
+  # 超过它没收到飞控状态，上锁状态显示为未知。只影响显示，不影响估计。
+  status_timeout_us: 1500000
+initial:
+  # 没有航向传感器，开始估计时的艇首方向定为 0，之后给出的是相对航向。
+  yaw_rad: 0.0
+  # 每组三轴的初始方差，依次为位置、速度、姿态、陀螺零偏、加计零偏，国际单位的平方。
+  # 姿态 0.04 对应标准差约 11°，容得下在搬动、磕碰中启动。
+  variances: [1.0, 0.25, 0.04, 0.0001, 0.04]
 noise:
-  # 连续白噪声和偏置随机游走密度，SI 单位除以 sqrt(Hz)。
+  # 连续白噪声和零偏随机游走的密度，国际单位除以 sqrt(Hz)。
   gyro: 0.001
   accel: 0.01
   gyro_bias: 0.00002
   accel_bias: 0.0002
+gyro_bias:
+  # 第一次连续静止满 5 s 时，取陀螺均值作零偏，用来减慢航向漂移。没学到也不影响姿态可用。
+  still_us: 5000000
+  # 静止的判据。角速度、比力模长与 g 之差、5 s 内比力的散布。
+  gyro_limit_rad_s: 0.03
+  accel_tolerance_m_s2: 0.4
+  max_scatter_m_s2: 0.12
+  # 均值超过它（约 0.6°/s）当作在缓慢转动，不学。
+  max_rate_rad_s: 0.01
+  variance: 0.000001
+tilt:
+  # 每 50 ms 用重力方向拉回一次倾角。
+  # 观测方差 = variance + motion_weight * (比力与估计重力之差的平方)，晃得越厉害权重越低，但不到零。
+  interval_us: 50000
+  variance_m2_s4: 0.25
+  motion_weight: 64.0
 pressure:
   # 本艇外置 MS5837 的设备号，2026-12-23 实机核对。它由 I2C 口、地址和驱动类型决定，换口后重新核对。
-  # 写 0 表示不用水压，深度保持无效。禁止按话题序号猜测或回退到内置气压。
+  # 写 0 表示不用水压，深度保持无效。
   water_id: 5142033
-  air_id: 4028193
-  max_air_age_us: 600000
-  max_sample_delay_us: 50000
   density_kg_m3: 1000.0
-  # 固定参考气压 101300 Pa（AdapterConfig::kSurfacePa），不在启动或断流时归零。
-  timeout_us: 250000
-  # 合格外压连续被滤波器拒收满 1 s 才恢复垂向状态。0 关闭恢复。
-  recovery_us: 1000000
-  # 仅用于连续拒收的判定。相邻探头读数最多相差 0.15 m + 3 m/s × 采样间隔。
-  # 台架试验初值，20 Hz 下允许 0.30 m。原始水压检查和正常融合仍使用各自门限。
-  recovery_margin_m: 0.15
-  recovery_speed_m_s: 3.0
+  # 深度 = (绝压 - 101300 Pa) / (密度 * g)。参考气压固定，见 px4_sample_adapter.h 的 kSurfacePa。
+  # 超过它没有用上水压，深度才无效。
+  timeout_us: 1000000
+  # 连续这么多帧都与估计对不上时，改以探头为准。20 Hz 下约 0.5 s。
+  reset_after: 10
   arm_frd_m: [0.0, 0.0, 0.0]
   variance_m2: 0.0025
-  nis_gate: 6.635
+  # 25 对应 5 倍标准差，快速升沉和搬动时不会误拒。
+  nis_gate: 25.0
 dvl:
   enabled: false
-  # DVL 测点相对估计原点的杆臂。下方矩阵按行把传感器轴旋转到艇体 FRD。
+  # DVL 测点相对估计原点的位置。下方矩阵按行把传感器轴转到艇体 FRD。
   arm_frd_m: [0.0, 0.0, 0.0]
   rotation_frd_sensor: [1,0,0, 0,1,0, 0,0,1]
+  # 单帧失锁或被拒收只丢那一帧。超过它没有可用的，速度才无效。
   timeout_us: 500000
-  lock_samples: 3
   gyro_variance: 0.0001
   nis_gate: 11.345
+  # 没有对底速度时，水平速度按“约为 0”弱约束，方差 32 对应 5.7 m/s，不压制真实运动。
+  zero_speed_variance: 32.0
+  # 对底速度恢复时先把水平速度放开到这个方差，再直接取测量值。
+  restart_speed_variance: 4.0

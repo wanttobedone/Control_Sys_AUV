@@ -1,5 +1,5 @@
-# AUV2 执行端唯一参数表。由 MEE 维护，Jetson 的 start_auv2.sh 直接读取仓库中的本文件。
-# 只匹配名为 auv2_output 的节点，兼容实艇根命名空间、空跑和隔离测试命名空间。
+# AUV2 动力程序的参数表。auv2_gateway.launch 读的是安装目录里的副本，改完要重编 rov_bringup 再重开 gateway。
+# 只匹配名为 auv2_output 的节点，不限命名空间。网口地址和艇号在 auv2_gateway.launch 里。
 /**/auv2_output:
   ros__parameters:
     # T1…T8 按 CAD 的物理正推力编号。motor[i] 是对应的 PX4 Motor 号，从 1 开始。
@@ -13,10 +13,6 @@
     # 每次连接动力都从这个值开始。解锁后在地面站的限幅框里改，只在这次连接内有效。
     limit_percent: 30
 
-    # 本艇有线网络和艇号。bind 是 Jetson 网口，peer 是笔记本网口，其他地址连不进来。
-    bind: "192.168.58.2"
-    peer: "192.168.58.1"
     port: 17883
-    vehicle_id: "auv2-lab"
     system_id: 1
     status_timeout_ms: 1500

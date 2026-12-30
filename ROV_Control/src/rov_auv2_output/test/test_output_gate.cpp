@@ -405,7 +405,7 @@ TEST(Output, FailClosedOnWrongModeArmingAndFailsafe)
     EXPECT_TRUE(d.terminal);
     EXPECT_FALSE(d.heartbeat);
     EXPECT_FALSE(d.motors);
-    // 飞控自行上锁由新状态证明。掉出 Offboard 或进入保护时，仍应尝试普通上锁。
+    // 飞控自行上锁由新状态证明。掉出 Offboard 或进入保护时，仍应尝试上锁。
     EXPECT_EQ(d.request, s.armed ? Request::Disarm : Request::None);
     EXPECT_EQ(d.reason, s.armed ? "flight_state_lost" : "flight_disarmed");
     expectZero(d.control);
@@ -540,7 +540,7 @@ TEST(Output, ExternalArmIsNeverTakenOverButXAndExitCanLock)
 
 TEST(Output, ExternalArmDisconnectDoesNotRequireFirstStickSample)
 {
-  // 已接管的会话既可能丢掉第一帧，也可能在运行中失去输入。两者均只请求普通上锁，
+  // 已接管的会话既可能丢掉第一帧，也可能在运行中失去输入。两者均只请求上锁，
   // 不发送 Offboard 心跳或电机帧。未接管时仅收到外部解锁状态不产生请求。
   for (const auto action : {Action::Lost, Action::Steer})
   {

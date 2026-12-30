@@ -1,5 +1,5 @@
-// AUV2 开环节点。默认构建只有空跑程序，真实发布者仅存在于独立编译的目标。
-// 本机先核对长按、ACK 和新鲜的飞控状态。只请求模式与普通解锁/上锁，不写参数。
+// AUV2 开环节点。同一份源码编出 auv2_output_px4 和只算不发的 auv2_output_dry。
+// 本机先核对长按、ACK 和新鲜的飞控状态。只请求切模式、普通解锁和强制上锁，不写参数。
 #include "rov_auv2_output/operator_server.h"
 
 #include <px4_msgs/msg/vehicle_status.hpp>
@@ -298,7 +298,9 @@ private:
     {
       cmd.command = Command::VEHICLE_CMD_COMPONENT_ARM_DISARM;
       cmd.param1 = request == Request::Arm ? 1.f : 0.f;
-      cmd.param2 = 0.f; // 只发普通请求，保留 PX4 对解锁、上锁的全部检查。
+      // 解锁填 0，由 PX4 做完全部检查。上锁填 21196 强制执行。PX4 在水里从不判定着陆，
+      // 会拒绝普通上锁，要等心跳断掉 1 s 才锁上。
+      cmd.param2 = request == Request::Disarm ? 21196.f : 0.f;
     }
     sent_request_ = request;
     if (!retry)

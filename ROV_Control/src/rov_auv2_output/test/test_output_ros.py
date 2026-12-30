@@ -303,7 +303,7 @@ class OutputTest(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         stop = self.requests[0]
         self.assertEqual((stop.command, stop.param1, stop.param2),
-                         (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 0.))
+                         (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 21196.))
         self.assertFalse(self.commands or self.beats)
         self.respond(stop)
         self.send_status(False)
@@ -315,7 +315,7 @@ class OutputTest(unittest.TestCase):
         self.spin(.05)
         stop = self.requests[-1]
         self.assertEqual((stop.command, stop.param1, stop.param2),
-                         (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 0.))
+                         (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 21196.))
         self.assertNotEqual(stop.source_component, self.requests[1].source_component)
         self.respond(self.requests[1])  # 迟到的 ARM 回执不可充当 DISARM
         self.send_status(False, offboard=True)
@@ -341,7 +341,7 @@ class OutputTest(unittest.TestCase):
         self.spin(.06)
         self.assertEqual(len(self.requests), 1)
         self.assertFalse(self.beats or self.commands)
-        # 明确拒绝后不能声称已上锁，也不能恢复旧推力。下一次普通上锁被接受时模拟 ACK 丢失。
+        # 明确拒绝后不能声称已上锁，也不能恢复旧推力。下一次上锁被接受时模拟 ACK 丢失。
         self.respond(self.requests[0], VehicleCommandAck.VEHICLE_CMD_RESULT_DENIED)
         for _ in range(16):
             self.send_status(True)
@@ -354,7 +354,7 @@ class OutputTest(unittest.TestCase):
         self.assertFalse(self.beats or self.commands)
         for cmd in self.requests:
             self.assertEqual((cmd.command, cmd.param1, cmd.param2),
-                             (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 0.))
+                             (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 21196.))
         self.send_status(False)
         self.spin(.04)
         self.assertEqual(self.exchange("disarm")[12], "disarmed")
@@ -482,7 +482,7 @@ class OutputTest(unittest.TestCase):
 
     def test_stale_status_is_terminal(self):
         self.drive()
-        for _ in range(20):
+        for _ in range(40):  # 每次约 60 ms，要等过参数表里的 1500 ms
             reply = self.exchange("steer", 1000)
             if reply[2] == "stopped":
                 break

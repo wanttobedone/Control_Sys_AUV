@@ -1,16 +1,11 @@
-# 两个压力订阅实例的最近一条原始消息，数组下标对应实例号。packets=0 时尚未收到。
-# 原始读数供核对来源，不能直接用于定深。age_us 为报告时刻减去源采样时刻。
+# 一个压力话题最近一条原始读数，数组下标对应话题序号。packets=0 为还没收到。
 uint64 packets
 uint32 device_id
-bool external_known
-bool is_external
+# 飞控采样时刻和本机收到的时刻，微秒。
 int64 sample_us
-int64 published_us
 int64 received_us
-int64 age_us
 float64 pressure_pa
 float64 temperature_c
 uint32 error_count
-uint32 error_increase
-bool counter_reset
+# ok 为能换算成深度，other_device 为不是配置的水压计，invalid 为超出量程。
 string check

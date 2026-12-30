@@ -1,6 +1,5 @@
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <json/json.h>
 #include <rov_auv2_estimation/msg/auv_estimate.hpp>
@@ -11,41 +10,24 @@ namespace rov_auv2::gateway
 using Report = rov_auv2_estimation::msg::AuvEstimate;
 using TimeUs = std::int64_t;
 
-// 输入的源时刻和 ROS 接收时刻均用 Jetson 时间。后续过期只按本机单调钟累计。
-// 四项独立，水压计停报不遮住姿态，未接水平定位时不生成虚假经纬度或航向。
+// 把最近一份估计报告转成发给地面站的一行 JSON。
+//
+// 一行里有四组，分别是估计器诊断、姿态、深度和外置水压。各组能不能用由估计器判断，
+// 这里只换成地面站的字段。报告停了 250 ms，四组一起标成 stale，再来一份就恢复。
 class Summary
 {
 public:
+  // vehicle 为艇号，boot 为 Jetson 本次开机的编号，origin 为 live 或 sim。
   Summary(const std::string &vehicle, const std::string &boot, const std::string &origin);
-  void onEstimate(const Report &report, TimeUs ros_us, TimeUs steady_us);
-  void invalidate(const std::string &reason);
-  std::string buildTelemetry(TimeUs steady_us);
+  // now_us 为收到报告时的本机单调钟，不用消息里的时间，免得受对时影响。
+  void onEstimate(const Report &report, TimeUs now_us);
+  // 生成一行，末尾带换行。
+  std::string buildTelemetry(TimeUs now_us);
 
 private:
-  enum Index : std::size_t
-  {
-    Estimator,
-    Attitude,
-    Depth,
-    Pressure
-  };
-  struct Sample
-  {
-    TimeUs source = 0;
-    TimeUs updated = 0;
-    TimeUs initial_age = 0;
-    bool valid = false;
-    std::string reason = "waiting";
-    Json::Value data{Json::objectValue};
-  };
-  void updateSample(Index i, TimeUs stamp, bool valid, Json::Value data, const std::string &reason,
-                    TimeUs ros_us, TimeUs steady_us);
-  std::array<Sample, 4> samples_;
-  std::uint64_t resets_ = 0;
-  std::uint64_t clocks_ = 0;
-  std::uint32_t depth_resets_ = 0;
+  Json::Value identity_; // 每行开头都一样的艇号、开机编号等
+  Report last_;
+  TimeUs received_us_ = 0; // 0 为还没收到过报告
   std::uint64_t sequence_ = 0;
-  bool first_ = true;
-  Json::Value identity_;
 };
 } // namespace rov_auv2::gateway

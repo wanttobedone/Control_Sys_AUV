@@ -1,62 +1,50 @@
-# header 为估计时刻，局部参考系 Z 向下，X 轴由初始相对航向确定。
-# 有效性分开处理。没有水压时仍可展示姿态，严禁据此画 XY 轨迹。
+# AUV2 状态估计，约 50 Hz。header.stamp 为最近一帧 IMU 的时刻，下面各量都对应这一刻。
+# 局部参考系 Z 向下，X 轴是开始估计时的艇首方向。各有效位互相独立，无效时数值为 NaN。
 std_msgs/Header header
-# 本机生成本次诊断的时间。静止对齐前也可更新，不能当成 IMU 采样时刻。
+# 发出本条消息时的 Jetson 时间，微秒。
 int64 report_us
-bool sources_consistent
-# 仅用于显示。status_fresh=false 时解锁状态未知，不可由 disarmed_fresh 反推。
+# 只供显示，不影响估计。status_fresh=false 时不知道飞控是否上锁。
 bool status_fresh
 bool disarmed_fresh
 bool attitude_valid
-bool absolute_heading_valid
-bool xy_valid
 bool depth_valid
 bool velocity_valid
+# 没有航向和水平定位的传感器，这一版始终为 false。
+bool absolute_heading_valid
+bool xy_valid
 geometry_msgs/Quaternion q_local_frd
 geometry_msgs/Vector3 angular_rate_frd_rad_s
 geometry_msgs/Vector3 velocity_frd_m_s
+# 深度和垂直速度向下为正，以固定参考气压 surface_pa 为水面。
 float64 depth_m
 float64 vertical_speed_m_s
 float64 depth_variance_m2
+float64 surface_pa
+# 最近一次用上的水压、DVL 采样时刻，微秒，0 为还没有。
 uint64 last_depth_us
 uint64 last_dvl_us
-uint32 air_device_id
-bool air_selection_valid
-# 上锁试验中保留原始压力用于查设备号，即使尚未设置 water_device_id。
+# 配置的外置水压计设备号，以及两个压力话题的原始读数。没配置设备号时也有读数，供查设备号。
 uint32 water_device_id
 PressureSource[2] pressure_sources
-# 首版用固定 101300 Pa，采样起止时间为 0。能否使用估计深度只看 depth_valid。
-float64 surface_pa
-int64 surface_first_us
-int64 surface_last_us
+# 最近一帧的处理结果。ok 为正常，timeout 为收到过但停了，waiting 为还没收到能用的数据。
 string imu_check
-uint64 imu_rejected
-uint64 stale_imu_packets
-# 本进程累计。首次静止对齐前的中断 = 总中断数 - 对齐后的中断数。
-uint64 imu_interruptions
-uint64 imu_interruptions_after_alignment
-# 已接纳的近似次数，不计入中断。两个时长/时刻均以微秒计，无历史时为 0。
-uint64 imu_short_gaps
-int64 last_gap_missing_us
-int64 last_short_gap_us
-# true 时估计包含近期的单帧近似。false 也必须另查各分项有效位。
-bool imu_degraded
-int64 last_imu_fault_us
-string last_imu_fault
-uint64 clock_resets
 string pressure_check
 string dvl_check
+# 以下为本进程累计计数。
+# 丢掉的帧，中间丢过帧但接着积分的次数，断流超过 0.5 s 的次数，最近一次异常及其 Jetson 时间。
+uint64 imu_rejected
+uint64 imu_short_gaps
+uint64 imu_interruptions
+string last_imu_fault
+int64 last_imu_fault_us
+bool gyro_bias_learned
+# 数值损坏后从头开始的次数，正常为 0。
 uint64 reset_count
 uint64 replayed_steps
 uint32 depth_accepted
 uint32 depth_rejected
-# 本段滤波诊断，整段重新对齐时清零。深度恢复单列，不计入整机 reset_count。
+# 连续拒收后改以探头为准的次数。
 uint32 depth_reset_count
 uint32 tilt_accepted
-uint32 tilt_rejected
-uint64 tilt_motion_skips
-# 比力方向持续与预测重力冲突，以及上锁后通过检查的弱纠偏次数。姿态传播单独标记。
-bool tilt_degraded
-uint64 tilt_weak_updates
 uint32 dvl_accepted
 uint32 dvl_rejected

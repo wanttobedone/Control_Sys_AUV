@@ -4,6 +4,7 @@
 
 namespace rov_auv2
 {
-// 只在入口加载一次。两条入口共享配置，防止回放和 ROS 运行时使用不同时间门限。
+// 读取 rov_bringup/config/auv2_estimation.yaml。缺项或类型不对时抛出异常。
+// 节点启动时读一次，离线回放共用，保证两边用的是同一组数。
 SessionConfig loadConfig(const std::string &file);
 } // namespace rov_auv2

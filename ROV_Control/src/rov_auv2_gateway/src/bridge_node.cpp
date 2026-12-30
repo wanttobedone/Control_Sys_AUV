@@ -5,11 +5,9 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <netinet/tcp.h>
-#include <optional>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -46,8 +44,8 @@ class BridgeNode final : public rclcpp::Node
 {
 public:
   BridgeNode()
-      : Node("telemetry"), cache_(declare_parameter<std::string>("vehicle_id", "auv2-lab"),
-                                  bootId(), declare_parameter<std::string>("origin", "live"))
+      : Node("telemetry"), summary_(declare_parameter<std::string>("vehicle_id", "auv2-lab"),
+                                    bootId(), declare_parameter<std::string>("origin", "live"))
   {
     if (get_parameter("use_sim_time").as_bool() && get_parameter("origin").as_string() != "sim")
     {
@@ -66,26 +64,9 @@ public:
       throw std::invalid_argument("核对 port 与两端实际网卡地址");
     }
     address.sin_port = htons(static_cast<std::uint16_t>(port));
-    sub_ = create_subscription<Report>(
-        "state/eskf/estimate", rclcpp::QoS(1),
-        [this](const Report &r, const rclcpp::MessageInfo &info)
-        {
-          // 同主题出现两个估计节点时作废，换发布者后从新的时间基准开始。
-          const auto &gid = info.get_rmw_message_info().publisher_gid;
-          if (last_gid_ && std::memcmp(gid.data, last_gid_->data, sizeof(gid.data)) != 0)
-          {
-            cache_.invalidate("publisher_changed");
-          }
-          last_gid_ = gid;
-          if (sub_->get_publisher_count() == 1)
-          {
-            cache_.onEstimate(r, now().nanoseconds() / 1000, steadyUs());
-          }
-          else
-          {
-            cache_.invalidate("publisher_conflict");
-          }
-        });
+    sub_ =
+        create_subscription<Report>("state/eskf/estimate", rclcpp::QoS(1), [this](const Report &r)
+                                    { summary_.onEstimate(r, steadyUs()); });
     timer_ = create_wall_timer(std::chrono::milliseconds(50), [this]() { publishFrame(); });
     server_ = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     const int yes = 1;
@@ -152,10 +133,6 @@ private:
       disconnect();
       return;
     }
-    if (sub_->get_publisher_count() != 1)
-    {
-      cache_.invalidate("publisher_unavailable");
-    }
     const TimeUs t = steadyUs();
     if (!pending_.empty() && t - started_ >= 150000)
     {
@@ -169,7 +146,7 @@ private:
       {
         started_ = t;
       }
-      pending_ = cache_.buildTelemetry(t);
+      pending_ = summary_.buildTelemetry(t);
     }
     const auto bytes =
         send(client_, pending_.data() + offset_, pending_.size() - offset_, MSG_NOSIGNAL);
@@ -188,14 +165,13 @@ private:
     }
   }
 
-  Summary cache_;
+  Summary summary_;
   int server_ = -1;
   int client_ = -1;
   in_addr peer_{};
   std::string pending_;
   std::size_t offset_ = 0;
   TimeUs started_ = 0;
-  std::optional<rmw_gid_t> last_gid_;
   rclcpp::Subscription<Report>::SharedPtr sub_;
   rclcpp::TimerBase::SharedPtr timer_;
 };

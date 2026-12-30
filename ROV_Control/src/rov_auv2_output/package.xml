@@ -2,7 +2,7 @@
 <package format="3">
   <name>rov_auv2_output</name>
   <version>0.1.0</version>
-  <description>AUV2 independent open-loop output gate and opt-in PX4 adapter.</description>
+  <description>AUV2 open-loop output gate and PX4 adapter.</description>
   <maintainer email="maintainer@example.invalid">ROV_Control maintainer</maintainer>
   <license>Proprietary</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

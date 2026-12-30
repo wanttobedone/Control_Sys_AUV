@@ -1,4 +1,5 @@
-#include "rov_auv2_estimation/auv_eskf.h"
+// 估计核心。IMU 固定 200 Hz，除非注明，艇静止且水平。
+#include "rov_auv2_estimation/config.h"
 #include "rov_auv2_estimation/dvl_update.h"
 #include "ug_estimation/core/quaternion_utils.h"
 #include <Eigen/Cholesky>
@@ -8,345 +9,244 @@ namespace rov_auv2
 {
 namespace
 {
-constexpr Time origin = 1797488777924183;
+constexpr Time origin = 1797488777924183; // 与实机同量级的微秒时间戳
+constexpr double degree = 3.14159265358979323846 / 180.0;
+
+Time at(int step)
+{
+  return origin + step * Time(5000);
+}
+
 ImuSample imu(int step)
 {
   ImuSample z;
-  z.stamp_us = origin + step * Time(5000);
+  z.stamp_us = at(step);
   z.gyro_dt_us = 5000;
   z.accel_frd_m_s2.z() = -9.81;
   return z;
 }
+
 EstimatorConfig settings()
 {
-  EstimatorConfig c;
-  c.alignment_samples = 10;
-  c.dvl_lock_samples = 1;
-  return c;
-}
-void alignFlat(AuvEskf &filter)
-{
-  for (int i = 0; i < 10; ++i)
-  {
-    filter.onImu(imu(i));
-  }
-  ASSERT_TRUE(filter.aligned());
+  return loadConfig(AUV2_CONFIG).estimator;
 }
 
-TEST(Estimator, TiltAtStartAndRateBias)
+// 送入第 first 到 last 帧静止数据。
+void rest(AuvEskf &f, int first, int last)
 {
+  for (int i = first; i <= last; ++i)
+  {
+    ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
+  }
+}
+
+double yawOf(const AuvEskf &f)
+{
+  const Mat3 r = f.estimate().q_local_frd.toRotationMatrix();
+  return std::atan2(r(1, 0), r(0, 0));
+}
+
+double tiltErrorDeg(const AuvEskf &f, const Eigen::Quaterniond &truth)
+{
+  const Vec3 a = f.estimate().q_local_frd.conjugate() * Vec3::UnitZ();
+  const Vec3 b = truth.conjugate() * Vec3::UnitZ();
+  return std::atan2(a.cross(b).norm(), a.dot(b)) / degree;
+}
+
+DvlSample bottomSpeed(Time stamp, const Vec3 &velocity)
+{
+  return {stamp, velocity, .001 * Mat3::Identity()};
+}
+
+TEST(Estimator, FirstFrameGivesTilt)
+{
+  // 比力模长故意不等于 g，倾角只看方向，应与真值相同。
   AuvEskf f(settings());
-  // 同时存在倾角、沿重力方向的模长误差和固定陀螺零偏。水平先验会使此测试失败。
+  EXPECT_FALSE(f.estimate().attitude_valid);
   const Eigen::Quaterniond q =
       Eigen::AngleAxisd(.12, Vec3::UnitY()) * Eigen::AngleAxisd(-.21, Vec3::UnitX());
-  for (int i = 0; i < 500; ++i)
-  {
-    auto z = imu(i);
-    z.accel_frd_m_s2 = q.conjugate() * Vec3(0, 0, -9.93);
-    z.gyro_frd_rad_s = Vec3(.002, -.001, .003);
-    f.onImu(z);
-  }
-  const auto state = f.estimate(imu(499).stamp_us);
+  auto z = imu(0);
+  z.accel_frd_m_s2 = q.conjugate() * Vec3(0, 0, -9.93);
+  ASSERT_EQ(f.onImu(z), Check::Ok);
+  const auto state = f.estimate();
   ASSERT_TRUE(state.attitude_valid);
   EXPECT_LT(state.q_local_frd.angularDistance(q), 1e-10);
-  EXPECT_LT(state.omega_frd_rad_s.norm(), 1e-10);
-  EXPECT_FALSE(state.absolute_heading_valid);
-  EXPECT_FALSE(state.xy_valid);
   EXPECT_FALSE(state.depth_valid);
   EXPECT_FALSE(state.velocity_valid);
   EXPECT_TRUE(std::isnan(state.depth_m));
-  EXPECT_FALSE(f.estimate(imu(600).stamp_us).attitude_valid);
+  EXPECT_FALSE(state.velocity_frd_m_s.allFinite());
 }
 
-TEST(Estimator, WeightUnequalWindowsAndRequireEnoughElapsedTime)
+TEST(Estimator, LearnsGyroBiasOnceStill)
 {
-  auto cfg = settings();
-  cfg.alignment_samples = 2;
-  cfg.alignment_duration_us = 10000;
-  AuvEskf f(cfg);
-  // 窗口为 5、4、6 ms，第二帧有 +0.015 rad/s，其余为零，故初始零偏为 0.004。
-  for (int i = 0; i < 3; ++i)
+  const Vec3 bias(.002, -.001, .003);
+  AuvEskf f(settings());
+  for (int i = 0; i <= 1001; ++i)
   {
     auto z = imu(i);
-    if (i == 1)
+    z.gyro_frd_rad_s = bias;
+    ASSERT_EQ(f.onImu(z), Check::Ok);
+    ASSERT_TRUE(f.estimate().attitude_valid);
+    // 第一帧只用来起步，静止从第二帧计时，满 5 s 的那一帧学到零偏。
+    ASSERT_EQ(f.estimate().bias_learned, i == 1001) << i;
+  }
+  EXPECT_LT(f.estimate().omega_frd_rad_s.norm(), 1e-12);
+}
+
+TEST(Estimator, SlowTurnIsNotBias)
+{
+  // 1.1°/s 低于静止判据的 0.03 rad/s，但均值超过 0.01 rad/s，不能当成零偏减掉。
+  AuvEskf f(settings());
+  ASSERT_EQ(f.onImu(imu(0)), Check::Ok);
+  for (int i = 1; i <= 4000; ++i)
+  {
+    auto z = imu(i);
+    z.gyro_frd_rad_s.z() = .02;
+    ASSERT_EQ(f.onImu(z), Check::Ok);
+  }
+  EXPECT_FALSE(f.estimate().bias_learned);
+  EXPECT_NEAR(yawOf(f), .4, 1e-3); // 0.02 rad/s 转 20 s
+}
+
+TEST(Estimator, SilenceUpToHalfSecondIsBridged)
+{
+  // 匀速转动时，两端平均就是真实角速度，补出来的航向应与没丢帧相同。
+  for (int missing : {1, 20, 90, 99})
+  {
+    SCOPED_TRACE(missing);
+    AuvEskf f(settings());
+    for (int i = 0; i <= 300; ++i)
     {
-      z.gyro_frd_rad_s.y() = .015;
-      z.stamp_us -= 1000;
-      z.gyro_dt_us = 4000;
+      if (i > 100 && i <= 100 + missing)
+      {
+        continue;
+      }
+      auto z = imu(i);
+      z.gyro_frd_rad_s.z() = i == 0 ? 0. : .4;
+      ASSERT_EQ(f.onImu(z), Check::Ok);
     }
-    if (i == 2)
-    {
-      z.gyro_dt_us = 6000;
-    }
+    EXPECT_NEAR(yawOf(f), .4 * 1.5, 1e-3);
+  }
+}
+
+TEST(Estimator, LongerSilenceRestartsTiltAndKeepsYaw)
+{
+  // 间隔 0.505 s 才算断流。期间艇从水平变成横滚 20°，恢复后的第一帧就要给出新的倾角。
+  AuvEskf f(settings());
+  ASSERT_EQ(f.onImu(imu(0)), Check::Ok);
+  for (int i = 1; i <= 200; ++i)
+  {
+    auto z = imu(i);
+    z.gyro_frd_rad_s.z() = .5;
+    ASSERT_EQ(f.onImu(z), Check::Ok);
+  }
+  ASSERT_EQ(f.onDepth({at(200), .3, .0025}), Check::Ok);
+  ASSERT_TRUE(f.estimate().depth_valid);
+  const Eigen::Quaterniond tilted(Eigen::AngleAxisd(20 * degree, Vec3::UnitX()));
+  auto z = imu(301);
+  z.accel_frd_m_s2 = tilted.conjugate() * Vec3(0, 0, -9.81);
+  ASSERT_EQ(f.onImu(z), Check::Gap);
+  EXPECT_TRUE(f.estimate().attitude_valid);
+  EXPECT_LT(tiltErrorDeg(f, tilted), .1);
+  EXPECT_NEAR(yawOf(f), .5, 1e-3);
+  EXPECT_FALSE(f.estimate().depth_valid);
+  ASSERT_EQ(f.onDepth({at(302), .3, .0025}), Check::Ok);
+  z.stamp_us = at(302);
+  ASSERT_EQ(f.onImu(z), Check::Ok);
+  EXPECT_TRUE(f.estimate().depth_valid);
+}
+
+TEST(Estimator, LateFrameIsDroppedAndClockJumpRestarts)
+{
+  AuvEskf f(settings());
+  rest(f, 0, 100);
+  EXPECT_EQ(f.onImu(imu(100)), Check::Late);
+  EXPECT_EQ(f.onImu(imu(60)), Check::Late);
+  EXPECT_EQ(f.stampUs(), at(100));
+  // 飞控重启后时间从头数。跳回去的第一帧就接上，不等时间追到原来的地方。
+  auto z = imu(0);
+  z.stamp_us = 3000000;
+  EXPECT_EQ(f.onImu(z), Check::Gap);
+  z.stamp_us += 5000;
+  EXPECT_EQ(f.onImu(z), Check::Ok);
+  EXPECT_TRUE(f.estimate().attitude_valid);
+  EXPECT_EQ(f.estimate().resets, 0u);
+}
+
+TEST(Estimator, ClippedAccelKeepsGyro)
+{
+  // 磕碰时加计读数作废，陀螺仍是好的。0.5 s 内转 0.3 rad，姿态应跟上。
+  AuvEskf f(settings());
+  auto first = imu(0);
+  first.accel_valid = false;
+  EXPECT_EQ(f.onImu(first), Check::Waiting); // 第一帧要靠重力定倾角
+  EXPECT_FALSE(f.running());
+  rest(f, 1, 400);
+  for (int i = 401; i <= 500; ++i)
+  {
+    auto z = imu(i);
+    z.gyro_frd_rad_s.x() = .6;
+    z.accel_frd_m_s2 = Vec3(150, -150, 40);
+    z.accel_valid = false;
+    ASSERT_EQ(f.onImu(z), Check::Clipped);
+    ASSERT_TRUE(f.estimate().attitude_valid);
+  }
+  EXPECT_LT(tiltErrorDeg(f, Eigen::Quaterniond(Eigen::AngleAxisd(.3, Vec3::UnitX()))), .1);
+}
+
+TEST(Estimator, RecalibrationForgetsOnlyThatBias)
+{
+  const Vec3 bias(.003, -.002, .004);
+  const auto cfg = settings();
+  AuvEskf f(cfg);
+  for (int i = 0; i <= 1100; ++i)
+  {
+    auto z = imu(i);
+    z.gyro_frd_rad_s = bias;
     f.onImu(z);
-    EXPECT_EQ(f.aligned(), i == 2);
   }
-  EXPECT_NEAR(f.estimate(imu(2).stamp_us).omega_frd_rad_s.y(), -.004, 1e-12);
+  ASSERT_TRUE(f.estimate().bias_learned);
+  const auto before = f.estimate().q_local_frd;
+  const double accel_bias_variance = f.covariance()(14, 14);
+  // 飞控校准后读数已经是零。旧零偏还在的话，角速度会多出一个 -bias。
+  auto z = imu(1101);
+  z.gyro_calibration = 1;
+  ASSERT_EQ(f.onImu(z), Check::Ok);
+  EXPECT_LT(f.estimate().omega_frd_rad_s.norm(), 1e-6);
+  EXPECT_LT(f.estimate().q_local_frd.angularDistance(before), 1e-4);
+  EXPECT_FALSE(f.estimate().bias_learned);
+  EXPECT_NEAR(f.covariance()(9, 9), cfg.initial_variance[3], 1e-6);
+  EXPECT_NEAR(f.covariance()(14, 14), accel_bias_variance, 1e-4); // 远小于重置后的初值
+  z.stamp_us = at(1102);
+  z.accel_calibration = 1;
+  ASSERT_EQ(f.onImu(z), Check::Ok);
+  EXPECT_NEAR(f.covariance()(12, 12), cfg.initial_variance[4], 1e-6);
+  EXPECT_LT(f.estimate().q_local_frd.angularDistance(before), 1e-4);
 }
 
-TEST(Estimator, StationaryGateAndGyroPropagation)
+TEST(Estimator, TiltErrorIsPulledBackByGravity)
 {
+  // 陀螺凭空多出 0.2 rad/s、持续 0.5 s，积分出 5.7° 的假倾角。之后静止，重力应把它拉回来。
   AuvEskf f(settings());
-  for (int i = 0; i < 20; ++i)
+  rest(f, 0, 400);
+  for (int i = 401; i <= 500; ++i)
   {
-    auto s = imu(i);
-    s.gyro_frd_rad_s.z() = .2;
-    f.onImu(s);
+    auto z = imu(i);
+    z.gyro_frd_rad_s.y() = .2;
+    ASSERT_EQ(f.onImu(z), Check::Ok);
   }
-  EXPECT_FALSE(f.aligned());
-  for (int i = 20; i < 30; ++i)
-  {
-    f.onImu(imu(i));
-  }
-  for (int i = 30; i < 230; ++i)
-  {
-    auto s = imu(i);
-    s.gyro_frd_rad_s.z() = .3;
-    f.onImu(s);
-  }
-  const Eigen::Quaterniond yaw(Eigen::AngleAxisd(.3, Vec3::UnitZ()));
-  EXPECT_LT(f.estimate(imu(229).stamp_us).q_local_frd.angularDistance(yaw), 1e-10);
-  EXPECT_EQ(f.onImu(imu(228)), Check::Late);
-  EXPECT_EQ(f.onImu(imu(300)), Check::Gap);
-  EXPECT_FALSE(f.aligned());
-}
-
-TEST(Estimator, DepthAtSensorAndOutliers)
-{
-  auto cfg = settings();
-  cfg.pressure_arm_frd_m.z() = .2;
-  AuvEskf f(cfg);
-  alignFlat(f);
-  // 原点在水面而探头在其下 20 cm。若外层和 ESKF 各扣一次，会出现 -0.2 m。
-  f.onDepth({imu(10).stamp_us, .2, 1e-4});
-  f.onImu(imu(10));
-  const auto a = f.estimate(imu(10).stamp_us);
-  ASSERT_TRUE(a.depth_valid);
-  EXPECT_NEAR(a.depth_m, 0, 1e-12);
-  for (int i = 11; i < 81; ++i)
-  {
-    f.onDepth({imu(i).stamp_us, 100, 1e-4});
-    f.onImu(imu(i));
-  }
-  const auto b = f.estimate(imu(80).stamp_us);
-  EXPECT_EQ(b.diagnostics.accept_depth, 1u);
-  EXPECT_EQ(b.diagnostics.reject_depth, 70u);
-  EXPECT_EQ(b.diagnostics.depth_reset_count, 0u);
-  EXPECT_FALSE(b.depth_valid);
-  EXPECT_TRUE(b.attitude_valid);
-  EXPECT_TRUE(std::isnan(b.depth_m));
-}
-
-TEST(Estimator, DepthRecoveryUsesSourceTimeAndKeepsAttitude)
-{
-  auto cfg = settings();
-  cfg.pressure_arm_frd_m.z() = .2;
-  cfg.initial_variance[0] = .8;
-  cfg.initial_variance[1] = .3;
-  AuvEskf f(cfg);
-  alignFlat(f);
-  // 先得到有效的零深度。100 ms 起，感压面报 4.2 m，故障注入只用于验证失锁恢复。
-  // 20 Hz 下第 20 个拒收样本距第一个才 950 ms，第 21 个才满 1 s。
-  for (int i = 10; i <= 220; ++i)
-  {
-    if (i % 10 == 0)
-    {
-      f.onDepth({imu(i).stamp_us, i == 10 ? .2 : 4.2, 1e-4});
-    }
-    ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
-    const auto state = f.estimate(imu(i).stamp_us);
-    EXPECT_EQ(state.diagnostics.depth_reset_count, i < 220 ? 0u : 1u);
-    ASSERT_TRUE(state.attitude_valid);
-    if (i > 60)
-    {
-      EXPECT_FALSE(state.depth_valid);
-    }
-  }
-  const auto recovered = f.estimate(imu(220).stamp_us);
-  EXPECT_EQ(recovered.diagnostics.reject_depth, 21u);
-  EXPECT_EQ(recovered.diagnostics.accept_depth, 1u);
-  EXPECT_EQ(recovered.resets, 0u);
-  EXPECT_DOUBLE_EQ(f.covariance()(2, 2), .8);
-  EXPECT_DOUBLE_EQ(f.covariance()(5, 5), .3);
-  for (int i = 221; i <= 230; ++i)
-  {
-    f.onImu(imu(i));
-  }
-  // 恢复后的第一条正常压力恰好迟到，须在源时刻重放。杆臂只扣一次。
-  ASSERT_EQ(f.onDepth({imu(230).stamp_us, 4.2, 1e-4}), Check::Ok);
-  const auto next = f.estimate(imu(230).stamp_us);
-  ASSERT_TRUE(next.depth_valid);
-  EXPECT_NEAR(next.depth_m, 4.0, 1e-10);
-  EXPECT_NEAR(next.vertical_speed_m_s, 0.0, 1e-10);
-  EXPECT_EQ(next.diagnostics.accept_depth, 2u);
-  EXPECT_EQ(next.diagnostics.depth_reset_count, 1u);
-  EXPECT_GT(next.depth_variance_m2, 0);
-  EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(f.covariance()).info(), Eigen::Success);
-}
-
-TEST(Estimator, DepthRecoveryCannotSpanFaultSilenceOrAcceptedReading)
-{
-  // 每 100 ms 一次水压。先制造两段各不足 1 s 的拒收，运行到末尾。
-  // 源故障、长时间无数据、正常接受都必须打断计时。关闭恢复时再长也不置位。
-  // 最后一组在恰满 1 s 时收到正常压力，必须先尝试正常融合，不能无条件恢复。
-  for (int mode = 0; mode < 5; ++mode)
-  {
-    SCOPED_TRACE(mode);
-    auto cfg = settings();
-    if (mode == 3)
-    {
-      cfg.depth_recovery_us = 0;
-    }
-    AuvEskf f(cfg);
-    alignFlat(f);
-    for (int i = 10; i <= 320; ++i)
-    {
-      if (i % 20 == 0 && !(mode == 1 && i >= 140 && i <= 180))
-      {
-        const Time fault = mode == 0 && i >= 160 ? imu(155).stamp_us : 0;
-        const bool normal = (mode == 2 && i == 160) || (mode == 4 && i == 220);
-        const double depth = normal ? 0 : 10;
-        f.onDepth({imu(i).stamp_us, depth, .0025, fault});
-      }
-      ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
-    }
-    const auto state = f.estimate(imu(320).stamp_us);
-    EXPECT_EQ(state.diagnostics.depth_reset_count, 0u);
-    EXPECT_EQ(state.diagnostics.accept_depth, mode == 2 || mode == 4 ? 1u : 0u);
-    EXPECT_TRUE(state.attitude_valid);
-    EXPECT_FALSE(state.depth_valid);
-  }
-}
-
-TEST(Estimator, DepthRecoveryNeedsConsistentReadings)
-{
-  // 先正常融合 2 s，再让探头在 4 m 和 6 m 之间每 50 ms 交替。
-  // 各帧都够新且均被拒收，但相邻测量矛盾，不能合在一起触发深度恢复。
-  AuvEskf f(settings());
-  alignFlat(f);
-  for (int i = 10; i <= 1220; ++i)
-  {
-    if (i % 10 == 0)
-    {
-      double depth = 0;
-      if (i > 410)
-      {
-        // 第 1010 步是最后的 4 m，此后稳定在 4 m，满 1 s 才能恢复。
-        depth = i < 1010 && i % 20 == 0 ? 6 : 4;
-      }
-      ASSERT_EQ(f.onDepth({imu(i).stamp_us, depth, 1e-4}), Check::Ok);
-    }
-    ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
-    const auto state = f.estimate(imu(i).stamp_us);
-    ASSERT_TRUE(state.attitude_valid);
-    ASSERT_EQ(state.diagnostics.depth_reset_count, i < 1210 ? 0u : 1u) << i;
-    if (i > 460)
-    {
-      ASSERT_EQ(state.depth_valid, i == 1220) << i;
-    }
-  }
-  EXPECT_NEAR(f.estimate(imu(1220).stamp_us).depth_m, 4., 1e-8);
-}
-
-TEST(Estimator, DepthConsistencyUsesSamplingInterval)
-{
-  // 每步 IMU 间隔 5 ms。第 420 步起外压对应 4 m，过 0.5 s 再跳 0.40 m。
-  // 20 Hz 时允许差 0.30 m，第二次跳变须重新计时。10 Hz 时允许差 0.45 m，
-  // 可沿用原计时。这两个速率都应按源时间累计 1 s，不能按收到的帧数累计。
-  for (int stride : {10, 20})
-  {
-    SCOPED_TRACE(stride);
-    AuvEskf f(settings());
-    alignFlat(f);
-    const int reset_step = (stride == 10 ? 520 : 420) + 200;
-    for (int i = 10; i <= reset_step + stride; ++i)
-    {
-      if (i % stride == 0)
-      {
-        double depth = 0.;
-        if (i >= 420)
-        {
-          depth = i < 520 ? 4. : 4.4;
-        }
-        ASSERT_EQ(f.onDepth({imu(i).stamp_us, depth, 1e-4}), Check::Ok);
-      }
-      ASSERT_EQ(f.onImu(imu(i)), Check::Ok);
-      const auto state = f.estimate(imu(i).stamp_us);
-      ASSERT_EQ(state.diagnostics.depth_reset_count, i < reset_step ? 0u : 1u) << i;
-    }
-    EXPECT_NEAR(f.estimate(imu(reset_step + stride).stamp_us).depth_m, 4.4, 1e-8);
-  }
-}
-
-TEST(Estimator, TiltCorrectsDriftOnlyAtRest)
-{
-  auto cfg = settings();
-  // 专项检查原滤波器纠偏能力。下方人为引入 0.0566 rad（约 0.55 m/s²）
-  // 的两轴误差，须显式允许这么大的偏差进入观测，默认门限的边界另测。
-  cfg.tilt_transverse_limit_m_s2 = 0.60;
-  AuvEskf active(cfg);
-  cfg.tilt_enabled = false;
-  AuvEskf reference(cfg);
-  alignFlat(active);
-  alignFlat(reference);
-  // 模拟两个轴各出现 0.04 rad 的转角积分误差。随后重力方向恢复稳定。
-  for (int i = 10; i <= 250; ++i)
-  {
-    auto sample = imu(i);
-    if (i < 50)
-    {
-      sample.gyro_frd_rad_s = Vec3(.2, -.2, 0);
-    }
-    ASSERT_EQ(active.onImu(sample), Check::Ok);
-    ASSERT_EQ(reference.onImu(sample), Check::Ok);
-    if (i < 90)
-    {
-      EXPECT_EQ(active.estimate(sample.stamp_us).diagnostics.accept_tilt, 0u);
-    }
-  }
-  const auto a = active.estimate(imu(250).stamp_us);
-  const auto b = reference.estimate(imu(250).stamp_us);
-  // 第 90 步首次校正，之后每 10 步一次，共 17 次。
-  EXPECT_EQ(a.diagnostics.accept_tilt, 17u);
-  EXPECT_EQ(b.diagnostics.accept_tilt, 0u);
-  EXPECT_NEAR(b.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), std::sqrt(.0032),
-              1e-8);
-  EXPECT_LT(a.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), .01);
-  EXPECT_FALSE(a.absolute_heading_valid);
-  EXPECT_FALSE(a.xy_valid);
-}
-
-TEST(Estimator, HorizontalAccelerationCannotMasqueradeAsTiltAndCorrectionResumes)
-{
-  // 水平比力 1 m/s² 与重力的合量仍能通过原模长门。姿态真值始终水平。
-  for (const Vec3 &accel : {Vec3(1., 0., 0.), Vec3(-1., 0., 0.), Vec3(0., .4, 0.)})
-  {
-    AuvEskf f(settings());
-    alignFlat(f);
-    for (int i = 10; i <= 209; ++i)
-    {
-      auto s = imu(i);
-      s.accel_frd_m_s2 += accel;
-      ASSERT_EQ(f.onImu(s), Check::Ok);
-    }
-    const auto moving = f.estimate(imu(209).stamp_us);
-    EXPECT_TRUE(moving.attitude_valid);
-    EXPECT_EQ(moving.diagnostics.accept_tilt, 0u);
-    EXPECT_EQ(moving.tilt_motion_skips, 200u);
-    EXPECT_LT(moving.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()), 1e-8);
-    for (int i = 210; i <= 250; ++i)
-    {
-      f.onImu(imu(i));
-    }
-    EXPECT_EQ(f.estimate(imu(250).stamp_us).diagnostics.accept_tilt, 1u);
-  }
+  const Eigen::Quaterniond level = Eigen::Quaterniond::Identity();
+  const double wrong = tiltErrorDeg(f, level);
+  EXPECT_GT(wrong, 3.);
+  rest(f, 501, 501 + 20 * 200);
+  EXPECT_LT(tiltErrorDeg(f, level), 1.);
 }
 
 TEST(Estimator, RealPitchRotationIsPreserved)
 {
+  // 真实俯仰 0.2 rad/s 转 1 s 后停住，重力方向与姿态一致，不能被拉回水平。
   AuvEskf f(settings());
-  alignFlat(f);
-  // 用 0.2 rad/s 真实俯仰 1 s，停止后重力约束应继续工作，不能拉回水平。
+  rest(f, 0, 9);
   for (int i = 10; i < 310; ++i)
   {
     auto s = imu(i);
@@ -355,52 +255,73 @@ TEST(Estimator, RealPitchRotationIsPreserved)
     s.accel_frd_m_s2 = Eigen::AngleAxisd(-pitch, Vec3::UnitY()) * Vec3(0, 0, -9.81);
     ASSERT_EQ(f.onImu(s), Check::Ok);
   }
-  const auto z = f.estimate(imu(309).stamp_us);
+  const auto z = f.estimate();
   EXPECT_GT(z.diagnostics.accept_tilt, 0u);
-  const Eigen::Quaterniond truth(Eigen::AngleAxisd(.2, Vec3::UnitY()));
-  EXPECT_LT(z.q_local_frd.angularDistance(truth), .002);
-  auto bad = settings();
-  bad.tilt_transverse_limit_m_s2 = 0.;
-  EXPECT_THROW(AuvEskf{bad}, std::invalid_argument);
+  EXPECT_LT(z.q_local_frd.angularDistance(Eigen::Quaterniond(Eigen::AngleAxisd(.2, Vec3::UnitY()))),
+            .002);
 }
 
-TEST(Estimator, MotionBlocksTiltAndInvalidDirectionIsRejected)
+TEST(Estimator, DepthIsAtTheOriginNotTheProbe)
 {
+  // 原点在水面，探头在它下方 20 cm，读数 0.2 m。杆臂只应扣一次。
+  auto cfg = settings();
+  cfg.pressure_arm_frd_m.z() = .2;
+  AuvEskf f(cfg);
+  EXPECT_EQ(f.onDepth({at(0), .2, 1e-4}), Check::Waiting);
+  rest(f, 0, 9);
+  ASSERT_EQ(f.onDepth({at(10), .2, 1e-4}), Check::Ok);
+  rest(f, 10, 10);
+  ASSERT_TRUE(f.estimate().depth_valid);
+  EXPECT_NEAR(f.estimate().depth_m, 0, 1e-12);
+}
+
+TEST(Estimator, TenRejectsInARowFollowTheProbe)
+{
+  // 20 Hz 水压。先在 0 m 稳定，再一直报 4 m。前 9 次拒收，第 10 次改以探头为准。
+  // 全程不到 1 s，深度和姿态都不应失效。
   AuvEskf f(settings());
-  alignFlat(f);
-  for (int i = 10; i < 200; ++i)
+  int step = 0;
+  auto pressure = [&](double depth)
   {
-    auto sample = imu(i);
-    if (i < 70)
-    {
-      sample.accel_frd_m_s2.z() -= 1.0;
-    }
-    else if (i < 140)
-    {
-      sample.gyro_frd_rad_s.z() = .05;
-    }
-    else
-    {
-      // 模长看似正常，实际比力方向倒置。方向检查在调用核心前就会撤下校正。
-      sample.accel_frd_m_s2.z() = 9.81;
-    }
-    f.onImu(sample);
+    rest(f, step + 1, step + 10);
+    step += 10;
+    ASSERT_EQ(f.onDepth({at(step), depth, 1e-4}), Check::Ok);
+    ASSERT_TRUE(f.estimate().attitude_valid);
+    ASSERT_TRUE(f.estimate().depth_valid);
+  };
+  rest(f, 0, 0);
+  for (int i = 0; i < 40; ++i)
+  {
+    pressure(0.);
   }
-  const auto state = f.estimate(imu(199).stamp_us);
-  EXPECT_EQ(state.diagnostics.accept_tilt, 0u);
-  EXPECT_EQ(state.diagnostics.reject_tilt, 0u);
-  EXPECT_EQ(state.tilt_motion_skips, 190u);
-  EXPECT_TRUE(state.attitude_valid);
+  for (int i = 0; i < 9; ++i)
+  {
+    pressure(4.);
+  }
+  EXPECT_NEAR(f.estimate().depth_m, 0., .01);
+  pressure(0.); // 中间来一次正常的，重新数起
+  for (int i = 0; i < 9; ++i)
+  {
+    pressure(4.);
+  }
+  EXPECT_NEAR(f.estimate().depth_m, 0., .01);
+  EXPECT_EQ(f.estimate().diagnostics.depth_reset_count, 0u);
+  pressure(4.);
+  EXPECT_NEAR(f.estimate().depth_m, 4., 1e-9);
+  EXPECT_EQ(f.estimate().diagnostics.depth_reset_count, 1u);
+  pressure(4.);
+  EXPECT_NEAR(f.estimate().depth_m, 4., 1e-6);
+  EXPECT_LT(tiltErrorDeg(f, Eigen::Quaterniond::Identity()), 1e-6);
+  EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(f.covariance()).info(), Eigen::Success);
 }
 
-TEST(Estimator, OneMissingPeriodWithPressureInsideTheInterval)
+TEST(Estimator, PressureInsideAMissingPeriod)
 {
-  // 适配层已允许一次正向缺口。两条真实陀螺样本相距 10 ms，后者积分仍为 5 ms。
-  // 让压力采样时刻落在缺少的前半步。压力晚到时，回放必须分段推进相同的总时长。
+  // 第 10 帧丢失，水压采样恰好落在它前面。压力按时到和晚到，结果必须相同。
   AuvEskf ordered(settings()), delayed(settings());
-  alignFlat(ordered);
-  alignFlat(delayed);
-  const DepthSample depth{imu(11).stamp_us - 8860, 0.016, 0.0025};
+  rest(ordered, 0, 9);
+  rest(delayed, 0, 9);
+  const DepthSample depth{at(11) - 8860, 0.016, 0.0025};
   ASSERT_EQ(ordered.onDepth(depth), Check::Ok);
   for (int i = 11; i <= 14; ++i)
   {
@@ -410,8 +331,8 @@ TEST(Estimator, OneMissingPeriodWithPressureInsideTheInterval)
     ASSERT_EQ(delayed.onImu(sample), Check::Ok);
   }
   ASSERT_EQ(delayed.onDepth(depth), Check::Ok);
-  const auto a = ordered.estimate(imu(14).stamp_us);
-  const auto b = delayed.estimate(imu(14).stamp_us);
+  const auto a = ordered.estimate();
+  const auto b = delayed.estimate();
   ASSERT_TRUE(a.depth_valid && b.depth_valid);
   EXPECT_EQ(b.replayed_steps, 4u);
   EXPECT_EQ(b.diagnostics.accept_depth, 1u);
@@ -423,17 +344,13 @@ TEST(Estimator, OneMissingPeriodWithPressureInsideTheInterval)
 
 TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
 {
-  auto cfg = settings();
-  // 缩短静止观察时间，让重放跨过多次倾角更新，验证静止计时和更新时刻一同回滚。
-  cfg.tilt_still_us = 20000;
-  cfg.tilt_interval_us = 10000;
-  AuvEskf forward(cfg), late(cfg);
-  alignFlat(forward);
-  alignFlat(late);
-  const Time stamp = imu(20).stamp_us + 2500;
-  const DepthSample z{stamp, 0.08, .0025};
-  const DvlSample v{stamp, true, Vec3(.03, -.04, .01), .001 * Mat3::Identity()};
-  const DepthSample next{imu(24).stamp_us, .085, .0025};
+  // 同一批水压和 DVL，一次按时到，一次等 IMU 走完再倒着到。重力校正也要按当时的时刻重做。
+  AuvEskf forward(settings()), late(settings());
+  rest(forward, 0, 9);
+  rest(late, 0, 9);
+  const DepthSample z{at(20) + 2500, 0.08, .0025};
+  const DvlSample v = bottomSpeed(z.stamp_us, Vec3(.03, -.04, .01));
+  const DepthSample next{at(24), .085, .0025};
   forward.onDepth(z);
   forward.onDvl(v);
   forward.onDepth(next);
@@ -441,17 +358,15 @@ TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
   {
     auto s = imu(i);
     s.gyro_frd_rad_s.y() = .015;
-    forward.onImu(s);
-    late.onImu(s);
+    ASSERT_EQ(forward.onImu(s), Check::Ok);
+    ASSERT_EQ(late.onImu(s), Check::Ok);
   }
   ASSERT_EQ(late.onDepth(next), Check::Ok);
   ASSERT_EQ(late.onDvl(v), Check::Ok);
   ASSERT_EQ(late.onDepth(z), Check::Ok);
-  EXPECT_EQ(late.onDepth(z), Check::Late);
-  const auto a = forward.estimate(imu(45).stamp_us);
-  const auto b = late.estimate(imu(45).stamp_us);
+  const auto a = forward.estimate();
+  const auto b = late.estimate();
   EXPECT_GT(b.replayed_steps, 0u);
-  EXPECT_EQ(a.diagnostics.accept_tilt, 16u); // 第 14、16、…、44 步
   EXPECT_EQ(b.diagnostics.accept_tilt, a.diagnostics.accept_tilt);
   EXPECT_EQ(b.diagnostics.accept_depth, 2u);
   EXPECT_EQ(b.diagnostics.accept_dvl, 1u);
@@ -459,106 +374,52 @@ TEST(Estimator, DelayedReplayMatchesChronologicalOrder)
   EXPECT_NEAR(a.depth_m, b.depth_m, 1e-10);
   EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-10);
   EXPECT_TRUE(forward.covariance().isApprox(late.covariance(), 1e-10));
-  EXPECT_TRUE(late.covariance().isApprox(late.covariance().transpose(), 1e-13));
   EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(late.covariance()).info(), Eigen::Success);
-  for (int i = 46; i < 150; ++i)
-  {
-    late.onImu(imu(i));
-  }
+  // 早于 300 ms 历史，或比最新 IMU 晚 300 ms 以上的，没法重算，只丢这一条。
+  rest(late, 46, 150);
   EXPECT_EQ(late.onDepth(z), Check::Late);
-  EXPECT_EQ(late.onDepth({imu(250).stamp_us, 0, .1}), Check::Stale);
+  EXPECT_EQ(late.onDepth({at(250), 0, .1}), Check::Late);
+  EXPECT_TRUE(late.estimate().attitude_valid);
 }
 
-TEST(Estimator, DepthUsesLockAtSampleTimeEvenOnReplay)
+TEST(Estimator, DepthUsesDvlStateAtSampleTimeEvenOnReplay)
 {
-  // 非零前向杆臂让水压与俯仰直接相关。只有已经采用且未过期的对底速度才允许全量修正。
-  // 同戳失锁、迟到压力和后续重新锁底均应按历史快照执行。
-  for (int mode = 0; mode < 4; ++mode)
+  // 探头在前方 25 cm，深度与俯仰直接相关。只有采样那一刻有可用的对底速度，才允许深度改姿态。
+  // mode 0 没有 DVL，1 恰好在有效期内，2 刚过有效期。
+  for (int mode = 0; mode < 3; ++mode)
   {
+    SCOPED_TRACE(mode);
     auto cfg = settings();
-    cfg.tilt_enabled = false;
     cfg.pressure_arm_frd_m = Vec3(.25, 0, 0);
     cfg.dvl_timeout_us = 50000;
     AuvEskf ordered(cfg), delayed(cfg);
-    alignFlat(ordered);
-    alignFlat(delayed);
-    const auto t = imu(30).stamp_us;
-    const DepthSample depth{t, .10, .0025};
-    const DvlSample lock{imu(mode == 2 ? 19 : 20).stamp_us, true, Vec3::Zero(),
-                         .001 * Mat3::Identity()};
-    const DvlSample loss{t, false};
-    for (auto *f : {&ordered, &delayed})
+    rest(ordered, 0, 9);
+    rest(delayed, 0, 9);
+    const DepthSample depth{at(30), .10, .0025};
+    if (mode != 0)
     {
-      if (mode != 0)
-      {
-        ASSERT_EQ(f->onDvl(lock), Check::Ok);
-      }
-    }
-    if (mode == 3)
-    {
-      ASSERT_EQ(ordered.onDvl(loss), Check::Ok);
+      const auto lock = bottomSpeed(at(mode == 1 ? 20 : 19), Vec3::Zero());
+      ASSERT_EQ(ordered.onDvl(lock), Check::Ok);
+      ASSERT_EQ(delayed.onDvl(lock), Check::Ok);
     }
     ASSERT_EQ(ordered.onDepth(depth), Check::Ok);
-    for (int i = 10; i <= 35; ++i)
-    {
-      ASSERT_EQ(ordered.onImu(imu(i)), Check::Ok);
-      ASSERT_EQ(delayed.onImu(imu(i)), Check::Ok);
-    }
-    // 第 1 组刚好在 50 ms 有效边界。第 2 组在观测前 55 ms 锁底，已经超时。
-    const auto before = ordered.estimate(imu(35).stamp_us);
-    ASSERT_TRUE(before.depth_valid);
-    EXPECT_NEAR(before.depth_m, .10, .002);
-    EXPECT_EQ(before.q_local_frd.angularDistance(Eigen::Quaterniond::Identity()) > 1e-6, mode == 1);
-    const DvlSample relock{imu(34).stamp_us, true, Vec3::Zero(), .001 * Mat3::Identity()};
+    rest(ordered, 10, 35);
+    rest(delayed, 10, 35);
+    ASSERT_TRUE(ordered.estimate().depth_valid);
+    EXPECT_EQ(tiltErrorDeg(ordered, Eigen::Quaterniond::Identity()) > 1e-6, mode == 1);
+    // 压力晚到时 DVL 已经重新锁底，仍要按采样那一刻处理。
+    const auto relock = bottomSpeed(at(34), Vec3::Zero());
     ASSERT_EQ(ordered.onDvl(relock), Check::Ok);
     ASSERT_EQ(delayed.onDvl(relock), Check::Ok);
     ASSERT_EQ(delayed.onDepth(depth), Check::Ok);
-    if (mode == 3)
-    {
-      ASSERT_EQ(delayed.onDvl(loss), Check::Ok);
-    }
-    const auto a = ordered.estimate(imu(35).stamp_us);
-    const auto b = delayed.estimate(imu(35).stamp_us);
+    const auto a = ordered.estimate();
+    const auto b = delayed.estimate();
     EXPECT_EQ(b.diagnostics.accept_depth, 1u);
     EXPECT_TRUE(b.velocity_valid);
     EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-12);
     EXPECT_NEAR(a.depth_m, b.depth_m, 1e-12);
     EXPECT_TRUE(ordered.covariance().isApprox(delayed.covariance(), 1e-12));
-    EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(delayed.covariance()).info(), Eigen::Success);
   }
-}
-
-TEST(Estimator, LatePressurePreservesPastTiltRecoveryPermission)
-{
-  // 先上锁形成纠偏条件，在解锁之后才收到纠偏前的水压。历史重放仍须在同一帧纠偏。
-  AuvEskf ordered(settings()), delayed(settings());
-  alignFlat(ordered);
-  alignFlat(delayed);
-  const DepthSample pressure{imu(640).stamp_us - 1000, .02, .0025};
-  for (int i = 10; i <= 685; ++i)
-  {
-    auto sample = imu(i);
-    if (i < 50)
-    {
-      sample.gyro_frd_rad_s.y() = .175;
-    }
-    sample.disarmed_since_us = i < 660 ? origin : 0;
-    if (i == 639)
-    {
-      ASSERT_EQ(ordered.onDepth(pressure), Check::Ok);
-    }
-    ASSERT_EQ(ordered.onImu(sample), Check::Ok);
-    ASSERT_EQ(delayed.onImu(sample), Check::Ok);
-  }
-  ASSERT_EQ(delayed.onDepth(pressure), Check::Ok);
-  const auto a = ordered.estimate(imu(685).stamp_us);
-  const auto b = delayed.estimate(imu(685).stamp_us);
-  EXPECT_GT(a.tilt_weak_updates, 0u);
-  EXPECT_GT(b.replayed_steps, 0u);
-  EXPECT_EQ(a.tilt_weak_updates, b.tilt_weak_updates);
-  EXPECT_EQ(a.tilt_degraded, b.tilt_degraded);
-  EXPECT_LT(a.q_local_frd.angularDistance(b.q_local_frd), 1e-12);
-  EXPECT_TRUE(ordered.covariance().isApprox(delayed.covariance(), 1e-12));
 }
 
 TEST(Estimator, DvlJacobianByFiniteDifferences)
@@ -604,64 +465,60 @@ TEST(Estimator, DvlJacobianByFiniteDifferences)
   }
 }
 
-TEST(Estimator, LostLockWinsAtSameTimestampAndRequiresFreshFrames)
+TEST(Estimator, DvlArmAndSingleBadFrame)
 {
-  auto cfg = settings();
-  cfg.dvl_lock_samples = 3;
-  AuvEskf f(cfg);
-  alignFlat(f);
-  for (int i = 10; i <= 12; ++i)
-  {
-    f.onDvl({imu(i).stamp_us, true, Vec3::Zero(), .001 * Mat3::Identity()});
-    f.onImu(imu(i));
-  }
-  const Time loss = imu(12).stamp_us;
-  ASSERT_TRUE(f.estimate(loss).velocity_valid);
-  ASSERT_EQ(f.onDvl({loss, false}), Check::Ok);
-  EXPECT_FALSE(f.estimate(loss).velocity_valid);
-  EXPECT_EQ(f.estimate(loss).diagnostics.accept_dvl, 0u);
-  EXPECT_EQ(f.onDvl({loss, true, Vec3::Zero(), .001 * Mat3::Identity()}), Check::Late);
-  for (int i = 13; i <= 15; ++i)
-  {
-    f.onDvl({imu(i).stamp_us, true, Vec3::Zero(), .001 * Mat3::Identity()});
-    f.onImu(imu(i));
-    EXPECT_EQ(f.estimate(imu(i).stamp_us).velocity_valid, i == 15);
-  }
-}
-
-TEST(Estimator, DvlRotationNoTranslationAndLockLoss)
-{
+  // 绕艇原点转动，前方 20 cm 的 DVL 测到向右 0.1 m/s，原点速度应为零。
   auto cfg = settings();
   cfg.dvl_arm_frd_m = Vec3(.2, 0, 0);
-  cfg.dvl_lock_samples = 3;
   AuvEskf f(cfg);
-  alignFlat(f);
-  for (int i = 10; i < 20; ++i)
+  rest(f, 0, 9);
+  auto turn = [&](int i)
   {
     auto s = imu(i);
     s.gyro_frd_rad_s.z() = .5;
-    // 绕艇原点转动，DVL 测点向右 0.1 m/s，而原点速度为零。
-    f.onDvl({s.stamp_us, true, Vec3(0, .1, 0), .001 * Mat3::Identity()});
-    f.onImu(s);
-    const auto a = f.estimate(s.stamp_us);
-    EXPECT_EQ(a.velocity_valid, i >= 12);
-    if (a.velocity_valid)
-    {
-      EXPECT_LT(a.velocity_frd_m_s.norm(), 1e-9);
-    }
-  }
-  auto t = imu(20).stamp_us;
-  f.onDvl({t, false});
-  f.onImu(imu(20));
-  EXPECT_FALSE(f.estimate(t).velocity_valid);
-  for (int i = 21; i <= 23; ++i)
+    return s;
+  };
+  for (int i = 10; i <= 60; ++i)
   {
-    t = imu(i).stamp_us;
-    f.onDvl({t, true, Vec3(100, 0, 0), .001 * Mat3::Identity()});
-    f.onImu(imu(i));
-    EXPECT_FALSE(f.estimate(t).velocity_valid);
+    // 第 40 帧是 100 m/s 的野值，只丢它自己，前后的速度一直有效。
+    ASSERT_EQ(f.onImu(turn(i)), Check::Ok);
+    ASSERT_EQ(f.onDvl(bottomSpeed(at(i), Vec3(i == 40 ? 100. : 0., .1, 0))), Check::Ok);
+    ASSERT_TRUE(f.estimate().velocity_valid);
+    ASSERT_LT(f.estimate().velocity_frd_m_s.norm(), 2e-3);
   }
-  EXPECT_EQ(f.estimate(t).diagnostics.reject_dvl, 1u);
+  EXPECT_EQ(f.estimate().diagnostics.reject_dvl, 1u);
+  // 0.5 s 没有可用的才无效。恢复后的第一帧就有效。
+  for (int i = 61; i <= 160; ++i)
+  {
+    ASSERT_EQ(f.onImu(turn(i)), Check::Ok);
+    ASSERT_TRUE(f.estimate().velocity_valid);
+  }
+  ASSERT_EQ(f.onImu(turn(161)), Check::Ok);
+  EXPECT_FALSE(f.estimate().velocity_valid);
+  EXPECT_FALSE(f.estimate().velocity_frd_m_s.allFinite());
+  ASSERT_EQ(f.onDvl(bottomSpeed(at(161), Vec3(0, .1, 0))), Check::Ok);
+  EXPECT_TRUE(f.estimate().velocity_valid);
+}
+
+TEST(Estimator, FirstDvlAfterTwoMinutesGivesMeasuredSpeed)
+{
+  // 加计有 0.05 m/s² 的水平零偏，两分钟没有对底速度。第一帧 DVL 报前进 0.8 m/s，
+  // 速度应直接等于测量，姿态不跟着跳。
+  AuvEskf f(settings());
+  int i = 0;
+  for (; i <= 24000; ++i)
+  {
+    auto z = imu(i);
+    z.accel_frd_m_s2.x() += .05;
+    f.onImu(z);
+  }
+  const auto before = f.estimate().q_local_frd;
+  const Vec3 speed(.8, 0, 0);
+  ASSERT_EQ(f.onDvl(bottomSpeed(at(i - 1), speed)), Check::Ok);
+  ASSERT_TRUE(f.estimate().velocity_valid);
+  EXPECT_LT((f.estimate().velocity_frd_m_s - speed).norm(), .01);
+  EXPECT_LT(f.estimate().q_local_frd.angularDistance(before), .1 * degree);
+  EXPECT_EQ(Eigen::LLT<ug_ekf::Mat15>(f.covariance()).info(), Eigen::Success);
 }
 } // namespace
 } // namespace rov_auv2
